@@ -587,7 +587,14 @@ function formatStreamDisplay(opts) {
   return { name, title };
 }
 
-function buildStreamEntry(name, title, url, slug, apiBase) {
+function buildStreamEntry(name, title, url, slug, apiBase, env) {
+  const pt = (env && (env.playTicket || env.f4kPlayTicket)) || "";
+  const headers = {
+    Referer: apiBase + "/",
+    Origin: apiBase,
+  };
+  if (pt) headers["X-F4K-PT"] = pt;
+
   return {
     name,
     title,
@@ -600,10 +607,7 @@ function buildStreamEntry(name, title, url, slug, apiBase) {
         enabled: true,
         mode: "hls-rewrite",
         autoUnwrapTs: true,
-        headers: {
-          Referer: apiBase + "/",
-          Origin: apiBase,
-        },
+        headers,
       },
     },
   };
@@ -877,7 +881,8 @@ async function handleStream({ type, id, env }) {
             display.title,
             masterUrl + "#aio_quality=" + v.quality,
             slug,
-            apiBase
+            apiBase,
+            env
           )
         );
       }
@@ -899,7 +904,7 @@ async function handleStream({ type, id, env }) {
         lockQuality: null,
       });
       outStreams.push(
-        buildStreamEntry(display.name, display.title, masterUrl, slug, apiBase)
+        buildStreamEntry(display.name, display.title, masterUrl, slug, apiBase, env)
       );
     }
   }
