@@ -15,10 +15,10 @@ const MOBILE_USER_AGENT =
 
 const manifest = {
   id: "community.fiml4k.local",
-  version: "1.0.6",
+  version: "1.0.7",
   name: "Nothing-P • Fiml4K",
   description:
-    "Phim 4K & Phim Bộ Vietsub (tự động liên kết Film4k Remote vượt giới hạn 5 phút, giải mã qua Local Proxy)",
+    "Phim 4K & Phim Bộ Vietsub (tự động tạo Play-Ticket gốc Android, phát trực tiếp qua Local Proxy)",
   idPrefixes: ["fiml4k", "tmdb", "imdb", "tt"],
   resources: [
     "catalog",
@@ -596,6 +596,11 @@ function formatStreamDisplay(opts) {
   return { name, title };
 }
 
+const F4K_APP_NAME = "android";
+const F4K_APP_TOKEN = "rhLMhSOh/TQCQbuFYWLnYOUoQulZrf4S";
+const F4K_USER_AGENT =
+  "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+
 let cachedQuickJsTicket = "";
 let cachedQuickJsExpiry = 0;
 
@@ -607,53 +612,107 @@ async function getAutoPlayTicket(env) {
     return cachedQuickJsTicket;
   }
 
-  // Fast timeout promise so local query never blocks or slows down stream retrieval
-  const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(""), 1200));
+  const apiBase = getApiBase(env);
+  const sessionCookie =
+    (env && (env.session || env.cookie || env.f4kSession || env.f4kCookie)) || "";
 
-  const queryPromise = (async () => {
-    const remoteUrl = ((env && env.remoteUrl) || "http://127.0.0.1:8080").replace(/\/+$/, "");
-    try {
-      const resp = await fetch(remoteUrl + "/ticket", {
-        method: "GET",
-        headers: { Accept: "application/json" },
-      });
-      if (resp && resp.ok) {
-        const txt = await resp.text();
-        const parsed = parseJsonSafe(txt);
-        if (
-          parsed &&
-          parsed.ticket &&
-          typeof parsed.ticket === "string" &&
-          parsed.ticket.length > 20
-        ) {
-          cachedQuickJsTicket = parsed.ticket;
-          cachedQuickJsExpiry = Date.now() + 5 * 60 * 1000;
-          return cachedQuickJsTicket;
-        }
-      }
-    } catch (_) {}
-    return "";
-  })();
-
+  // 1. Direct Native App Token Minting (Fast, zero dependencies, no Turnstile required!)
   try {
-    return await Promise.race([queryPromise, timeoutPromise]);
-  } catch (_) {
-    return "";
-  }
+    const headers = {
+      "User-Agent": F4K_USER_AGENT,
+      "X-F4K-App": F4K_APP_NAME,
+      "X-F4K-App-Token": F4K_APP_TOKEN,
+      "Accept": "application/json",
+    };
+    if (sessionCookie) {
+      headers["Cookie"] =
+        sessionCookie.indexOf("=") >= 0 ? sessionCookie : "session=" + sessionCookie;
+    }
+
+    const resp = await fetch(apiBase + "/api/play-ticket", {
+      method: "POST",
+      headers,
+    });
+    if (resp && resp.ok) {
+      const txt = await resp.text();
+      const parsed = parseJsonSafe(txt);
+      if (
+        parsed &&
+        parsed.token &&
+        typeof parsed.token === "string" &&
+        parsed.token.length > 20
+      ) {
+        cachedQuickJsTicket = parsed.token;
+        const exp =
+          typeof parsed.expires === "number"
+            ? parsed.expires - 60000
+            : Date.now() + 25 * 60 * 1000;
+        cachedQuickJsExpiry = Math.max(Date.now() + 60000, exp);
+        return cachedQuickJsTicket;
+      }
+    }
+  } catch (_) {}
+
+  // 2. Fallback: Query companion app on port 8080 if available
+  try {
+    const remoteUrl = ((env && env.remoteUrl) || "http://127.0.0.1:8080").replace(/\/+$/, "");
+    const resp = await fetch(remoteUrl + "/ticket", {
+      method: "GET",
+      headers: { Accept: "application/json" },
+    });
+    if (resp && resp.ok) {
+      const txt = await resp.text();
+      const parsed = parseJsonSafe(txt);
+      if (
+        parsed &&
+        parsed.ticket &&
+        typeof parsed.ticket === "string" &&
+        parsed.ticket.length > 20
+      ) {
+        cachedQuickJsTicket = parsed.ticket;
+        cachedQuickJsExpiry = Date.now() + 5 * 60 * 1000;
+        return cachedQuickJsTicket;
+      }
+    }
+  } catch (_) {}
+
+  return "";
 }
 
 function buildStreamEntry(name, title, url, slug, apiBase, env, playTicket) {
   const pt = playTicket || (env && (env.playTicket || env.f4kPlayTicket)) || "";
+  const sessionCookie =
+    (env && (env.session || env.cookie || env.f4kSession || env.f4kCookie)) || "";
+
+  // Embed pt in URL if not already present
+  let streamUrl = url;
+  if (pt && streamUrl.indexOf("pt=") < 0) {
+    const hashIdx = streamUrl.indexOf("#");
+    const basePart = hashIdx >= 0 ? streamUrl.slice(0, hashIdx) : streamUrl;
+    const hashPart = hashIdx >= 0 ? streamUrl.slice(hashIdx) : "";
+    const sep = basePart.indexOf("?") >= 0 ? "&" : "?";
+    streamUrl = basePart + sep + "pt=" + encodeURIComponent(pt) + hashPart;
+  }
+
+  const cookieVal =
+    (sessionCookie
+      ? (sessionCookie.indexOf("=") >= 0 ? sessionCookie : "session=" + sessionCookie) +
+        (pt ? "; " : "")
+      : "") + (pt ? "f4k_pt=" + pt : "");
+
   const headers = {
     Referer: apiBase + "/",
     Origin: apiBase,
+    "User-Agent": F4K_USER_AGENT,
+    "X-F4K-App": F4K_APP_NAME,
   };
   if (pt) headers["X-F4K-PT"] = pt;
+  if (cookieVal) headers["Cookie"] = cookieVal;
 
   return {
     name,
     title,
-    url,
+    url: streamUrl,
     type: "hls",
     behaviorHints: {
       notWebReady: false,
