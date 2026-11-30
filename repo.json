@@ -6,8 +6,8 @@
     {
       "id": "community.fiml4k.local",
       "name": "Nothing-P • Fiml4K",
-      "version": "1.0.5",
-      "description": "Phim 4K & Phim Bộ Vietsub (tự động kết nối Film4k Remote vượt 5 phút, giải mã qua Local Proxy)",
+      "version": "1.0.6",
+      "description": "Phim 4K & Phim Bộ Vietsub (tối ưu hóa luồng phát siêu tốc, tự động kết nối Film4k Remote)",
       "types": ["movie", "series"],
       "entry": "addons/fiml4k.js",
       "icon": "https://fiml4k.fun/favicon.ico"

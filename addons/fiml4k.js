@@ -15,10 +15,11 @@ const MOBILE_USER_AGENT =
 
 const manifest = {
   id: "community.fiml4k.local",
-  version: "1.0.5",
+  version: "1.0.6",
   name: "Nothing-P • Fiml4K",
   description:
     "Phim 4K & Phim Bộ Vietsub (tự động liên kết Film4k Remote vượt giới hạn 5 phút, giải mã qua Local Proxy)",
+  idPrefixes: ["fiml4k", "tmdb", "imdb", "tt"],
   resources: [
     "catalog",
     { name: "meta", types: ["movie", "series"], idPrefixes: ["fiml4k"] },
@@ -381,12 +382,13 @@ async function resolveTmdbToFiml4k(tmdbId, stremioType, env) {
 
   const title = stremioType === "series" ? tmdbData.name : tmdbData.title;
   if (!title) return null;
+  const origTitle = (stremioType === "series" ? tmdbData.original_name : tmdbData.original_title) || "";
   const year = String(
     (stremioType === "series" ? tmdbData.first_air_date : tmdbData.release_date) || ""
   ).slice(0, 4);
 
-  const slug = slugifyFiml4k(title);
-  if (slug) {
+  const slugsToTry = [slugifyFiml4k(title), slugifyFiml4k(origTitle)].filter(Boolean);
+  for (const slug of slugsToTry) {
     const titleData = await fetchTitleData(slug, apiBase);
     const movie = extractMovieObject(titleData);
     if (movie && matchesTmdbEntry(movie, tmdbId, stremioType)) {
@@ -394,16 +396,23 @@ async function resolveTmdbToFiml4k(tmdbId, stremioType, env) {
     }
   }
 
-  const candidates = await searchSuggest(title, apiBase);
-  for (let i = 0; i < Math.min(candidates.length, 6); i++) {
-    const item = candidates[i];
-    if (!item || !item.slug) continue;
-    const candType = fiml4kTypeToStremio(item.mediaType || item.type);
-    if (candType !== stremioType) continue;
-    const candData = await fetchTitleData(item.slug, apiBase);
-    const movie = extractMovieObject(candData);
-    if (movie && Number(movie.tmdbId) === Number(tmdbId)) {
-      return { slug: movie.slug || item.slug, title, year, titleData: candData };
+  const queriesToSearch = [title, origTitle].filter(Boolean);
+  for (const q of queriesToSearch) {
+    const candidates = await searchSuggest(q, apiBase);
+    for (let i = 0; i < Math.min(candidates.length, 6); i++) {
+      const item = candidates[i];
+      if (!item || !item.slug) continue;
+      const candType = fiml4kTypeToStremio(item.mediaType || item.type);
+      if (candType !== stremioType) continue;
+      const candData = await fetchTitleData(item.slug, apiBase);
+      const movie = extractMovieObject(candData);
+      if (movie) {
+        const tmdbMatched = movie.tmdbId != null && Number(movie.tmdbId) === Number(tmdbId);
+        const yearMatched = !movie.tmdbId && Math.abs((Number(movie.year) || 0) - (Number(year) || 0)) <= 1;
+        if (tmdbMatched || yearMatched) {
+          return { slug: movie.slug || item.slug, title, year, titleData: candData };
+        }
+      }
     }
   }
   return null;
@@ -598,13 +607,13 @@ async function getAutoPlayTicket(env) {
     return cachedQuickJsTicket;
   }
 
-  // Auto connect to local companion app (Film4k Remote) on port 8080
-  const remoteUrl = ((env && env.remoteUrl) || "http://127.0.0.1:8080").replace(/\/+$/, "");
-  const candidates = [remoteUrl + "/ticket", "http://localhost:8080/ticket"];
+  // Fast timeout promise so local query never blocks or slows down stream retrieval
+  const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(""), 1200));
 
-  for (let i = 0; i < candidates.length; i++) {
+  const queryPromise = (async () => {
+    const remoteUrl = ((env && env.remoteUrl) || "http://127.0.0.1:8080").replace(/\/+$/, "");
     try {
-      const resp = await fetch(candidates[i], {
+      const resp = await fetch(remoteUrl + "/ticket", {
         method: "GET",
         headers: { Accept: "application/json" },
       });
@@ -623,9 +632,14 @@ async function getAutoPlayTicket(env) {
         }
       }
     } catch (_) {}
-  }
+    return "";
+  })();
 
-  return "";
+  try {
+    return await Promise.race([queryPromise, timeoutPromise]);
+  } catch (_) {
+    return "";
+  }
 }
 
 function buildStreamEntry(name, title, url, slug, apiBase, env, playTicket) {
@@ -644,6 +658,9 @@ function buildStreamEntry(name, title, url, slug, apiBase, env, playTicket) {
     behaviorHints: {
       notWebReady: false,
       bingeGroup: "fiml4k-" + slug,
+      proxyHeaders: {
+        request: headers,
+      },
       localProxy: {
         enabled: true,
         mode: "hls-rewrite",
@@ -810,11 +827,13 @@ async function handleStream({ type, id, env }) {
   const episodeStr = String(episodeNum).padStart(2, "0");
   const encodedSlug = encodeURIComponent(slug);
 
-  const watchUrls = [
-    apiBase + "/api/watch/" + encodedSlug + "?e=s" + seasonStr + "e" + episodeStr,
-    apiBase + "/api/watch/" + encodedSlug + "?episode=" + episodeNum,
-    apiBase + "/api/watch/" + encodedSlug + "?ep=" + episodeNum,
-  ];
+  const watchUrls = isSeries
+    ? [
+        apiBase + "/api/watch/" + encodedSlug + "?e=s" + seasonStr + "e" + episodeStr,
+        apiBase + "/api/watch/" + encodedSlug + "?episode=" + episodeNum,
+        apiBase + "/api/watch/" + encodedSlug + "?ep=" + episodeNum,
+      ]
+    : [apiBase + "/api/watch/" + encodedSlug];
 
   let watchData = null;
   for (let i = 0; i < watchUrls.length; i++) {
@@ -853,6 +872,12 @@ async function handleStream({ type, id, env }) {
       }
       if (sources.length === 0) {
         sources = extractSources(titleData);
+      }
+      if (sources.length === 0 && !isSeries) {
+        const mObj = extractMovieObject(titleData);
+        if (mObj && mObj.hlsUrl) {
+          sources = [{ url: mObj.hlsUrl, label: "Server Fiml4K (Direct)" }];
+        }
       }
     }
   }
