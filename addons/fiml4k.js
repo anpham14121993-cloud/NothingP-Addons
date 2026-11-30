@@ -15,10 +15,10 @@ const MOBILE_USER_AGENT =
 
 const manifest = {
   id: "community.fiml4k.local",
-  version: "1.0.4",
+  version: "1.0.5",
   name: "Nothing-P • Fiml4K",
   description:
-    "Phim 4K & Phim Bộ Vietsub (tải online từ GitHub, chạy trực tiếp bằng IP thiết bị qua Local Proxy)",
+    "Phim 4K & Phim Bộ Vietsub (tự động liên kết Film4k Remote vượt giới hạn 5 phút, giải mã qua Local Proxy)",
   resources: [
     "catalog",
     { name: "meta", types: ["movie", "series"], idPrefixes: ["fiml4k"] },
@@ -587,8 +587,49 @@ function formatStreamDisplay(opts) {
   return { name, title };
 }
 
-function buildStreamEntry(name, title, url, slug, apiBase, env) {
-  const pt = (env && (env.playTicket || env.f4kPlayTicket)) || "";
+let cachedQuickJsTicket = "";
+let cachedQuickJsExpiry = 0;
+
+async function getAutoPlayTicket(env) {
+  const envTicket = (env && (env.playTicket || env.f4kPlayTicket)) || "";
+  if (envTicket) return envTicket;
+
+  if (cachedQuickJsTicket && Date.now() < cachedQuickJsExpiry) {
+    return cachedQuickJsTicket;
+  }
+
+  // Auto connect to local companion app (Film4k Remote) on port 8080
+  const remoteUrl = ((env && env.remoteUrl) || "http://127.0.0.1:8080").replace(/\/+$/, "");
+  const candidates = [remoteUrl + "/ticket", "http://localhost:8080/ticket"];
+
+  for (let i = 0; i < candidates.length; i++) {
+    try {
+      const resp = await fetch(candidates[i], {
+        method: "GET",
+        headers: { Accept: "application/json" },
+      });
+      if (resp && resp.ok) {
+        const txt = await resp.text();
+        const parsed = parseJsonSafe(txt);
+        if (
+          parsed &&
+          parsed.ticket &&
+          typeof parsed.ticket === "string" &&
+          parsed.ticket.length > 20
+        ) {
+          cachedQuickJsTicket = parsed.ticket;
+          cachedQuickJsExpiry = Date.now() + 5 * 60 * 1000;
+          return cachedQuickJsTicket;
+        }
+      }
+    } catch (_) {}
+  }
+
+  return "";
+}
+
+function buildStreamEntry(name, title, url, slug, apiBase, env, playTicket) {
+  const pt = playTicket || (env && (env.playTicket || env.f4kPlayTicket)) || "";
   const headers = {
     Referer: apiBase + "/",
     Origin: apiBase,
@@ -842,6 +883,7 @@ async function handleStream({ type, id, env }) {
   const rawFileName = String((downloadObj && downloadObj.name) || "");
   const rawSizeBytes = Number((downloadObj && downloadObj.size) || 0) || 0;
 
+  const autoTicket = await getAutoPlayTicket(env);
   const outStreams = [];
   for (let i = 0; i < sources.length; i++) {
     const src = sources[i];
@@ -882,7 +924,8 @@ async function handleStream({ type, id, env }) {
             masterUrl + "#aio_quality=" + v.quality,
             slug,
             apiBase,
-            env
+            env,
+            autoTicket
           )
         );
       }
@@ -904,7 +947,7 @@ async function handleStream({ type, id, env }) {
         lockQuality: null,
       });
       outStreams.push(
-        buildStreamEntry(display.name, display.title, masterUrl, slug, apiBase, env)
+        buildStreamEntry(display.name, display.title, masterUrl, slug, apiBase, env, autoTicket)
       );
     }
   }
