@@ -8,13 +8,14 @@
 
 const DEFAULT_API_BASE = "https://fiml4k.fun";
 const DEFAULT_TMDB_BASE = "https://api.themoviedb.org/3";
+const DEFAULT_TMDB_KEY = "b97222227e0440713868b5d5b71898b0";
 const API_PAGE_SIZE = 24;
 const MOBILE_USER_AGENT =
   "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36";
 
 const manifest = {
   id: "community.fiml4k.local",
-  version: "1.0.3",
+  version: "1.0.4",
   name: "Nothing-P • Fiml4K",
   description:
     "Phim 4K & Phim Bộ Vietsub (tải online từ GitHub, chạy trực tiếp bằng IP thiết bị qua Local Proxy)",
@@ -208,6 +209,7 @@ async function fetchJsonObject(url, apiBase) {
 async function fetchTmdbJson(urlWithoutKey, env) {
   const primary = (env && env.tmdbPrimaryKey) || "";
   const fallback = (env && env.tmdbFallbackKey) || "";
+  const keyToUse = primary || fallback || DEFAULT_TMDB_KEY;
   const sep = urlWithoutKey.indexOf("?") >= 0 ? "&" : "?";
 
   if (primary) {
@@ -218,19 +220,30 @@ async function fetchTmdbJson(urlWithoutKey, env) {
       );
       if (r1 && r1.ok) return parseJsonSafe(await r1.text());
       if (!r1 || (r1.status !== 401 && r1.status !== 429) || !fallback || fallback === primary) {
-        return null;
+        // Fall through to default if available
       }
     } catch (_) {
-      if (!fallback || fallback === primary) return null;
+      // Continue
     }
   }
-  if (fallback) {
+  if (fallback && fallback !== primary) {
     try {
       const r2 = await fetch(
         urlWithoutKey + sep + "api_key=" + encodeURIComponent(fallback),
         { method: "GET" }
       );
       if (r2 && r2.ok) return parseJsonSafe(await r2.text());
+    } catch (_) {
+      // Continue
+    }
+  }
+  if (DEFAULT_TMDB_KEY && DEFAULT_TMDB_KEY !== primary && DEFAULT_TMDB_KEY !== fallback) {
+    try {
+      const r3 = await fetch(
+        urlWithoutKey + sep + "api_key=" + encodeURIComponent(DEFAULT_TMDB_KEY),
+        { method: "GET" }
+      );
+      if (r3 && r3.ok) return parseJsonSafe(await r3.text());
     } catch (_) {
       return null;
     }
@@ -404,14 +417,48 @@ async function resolveImdbToFiml4k(imdbId, stremioType, env) {
     tmdbBase + "/find/" + encodeURIComponent(cleanImdb) + "?external_source=imdb_id",
     env
   );
-  if (!findData) return null;
-  const arr = findData[stremioType === "series" ? "tv_results" : "movie_results"];
-  const tmdbId = Array.isArray(arr) && arr[0] ? arr[0].id : null;
-  if (tmdbId == null) return null;
-  const resolved = await resolveTmdbToFiml4k(tmdbId, stremioType, env);
-  if (!resolved) return null;
-  const movie = extractMovieObject(resolved.titleData);
-  if (movie && movie.imdbId && String(movie.imdbId).toLowerCase() !== cleanImdb.toLowerCase()) {
+  let resolved = null;
+  if (findData) {
+    const arr = findData[stremioType === "series" ? "tv_results" : "movie_results"];
+    const tmdbId = Array.isArray(arr) && arr[0] ? arr[0].id : null;
+    if (tmdbId != null) {
+      resolved = await resolveTmdbToFiml4k(tmdbId, stremioType, env);
+      if (resolved) {
+        const movie = extractMovieObject(resolved.titleData);
+        if (movie && movie.imdbId && String(movie.imdbId).toLowerCase() !== cleanImdb.toLowerCase()) {
+          resolved = null;
+        }
+      }
+    }
+  }
+
+  if (!resolved) {
+    try {
+      const cmRes = await fetch(
+        "https://v3-cinemeta.strem.io/meta/" + stremioType + "/" + encodeURIComponent(cleanImdb) + ".json"
+      );
+      if (cmRes && cmRes.ok) {
+        const cmData = parseJsonSafe(await cmRes.text());
+        const cmMeta = cmData && cmData.meta;
+        if (cmMeta && cmMeta.name) {
+          const title = cmMeta.name;
+          const year = String(cmMeta.year || "").slice(0, 4);
+          const apiBase = getApiBase(env);
+          const candidates = await searchSuggest(title, apiBase);
+          for (let i = 0; i < Math.min(candidates.length, 6); i++) {
+            const item = candidates[i];
+            if (!item || !item.slug) continue;
+            const candType = fiml4kTypeToStremio(item.mediaType || item.type);
+            if (candType !== stremioType) continue;
+            const candData = await fetchTitleData(item.slug, apiBase);
+            const movie = extractMovieObject(candData);
+            if (movie) {
+              return { slug: movie.slug || item.slug, title, year, titleData: candData };
+            }
+          }
+        }
+      }
+    } catch (_) {}
     return null;
   }
   return resolved;
