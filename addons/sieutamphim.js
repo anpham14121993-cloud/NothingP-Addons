@@ -42,7 +42,7 @@ const SEARCH_EXTRA = [
 
 const manifest = {
   id: "community.sieutamphim.local",
-  version: "1.0.8",
+  version: "1.0.9",
   name: "Nothing-P • Siêu Tầm Phim",
   description:
     "Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (tự động định tuyến cổng chính thức, hỗ trợ đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)",
@@ -1054,6 +1054,8 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
       const s = mp4.sources[i];
       if (!s || !s.size) continue;
       const lbl = String(s.label || "HD");
+      const qNum = parseInt(lbl, 10);
+      if (!isNaN(qNum) && qNum < 720) continue; // Only 720p and above
       if (!groupsByLabel[lbl]) {
         groupsByLabel[lbl] = [];
         labelList.push(lbl);
@@ -1135,8 +1137,7 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
             },
             localProxy: {
               enabled: true,
-              mode: "prefix-skip",
-              skipBytes: 0,
+              mode: "http-headers",
               contentType: "video/mp4",
               headers: {
                 "User-Agent": USER_AGENT,
@@ -1542,12 +1543,13 @@ async function resolveBloggerStreams(providerUrl, metaInfo) {
       const im = u.match(/[?&]itag=(\d+)/);
       if (!im) continue; // skip SABR URLs without itag
       const itag = parseInt(im[1], 10);
+      if (itag !== 22 && itag !== 37) continue; // Only 720p (22) & 1080p (37)
       if (!byItag[itag]) {
         byItag[itag] = u;
         itagList.push(itag);
       }
     }
-    const order = [22, 37, 18];
+    const order = [37, 22];
     itagList.sort((a, b) => {
       const ia = order.indexOf(a);
       const ib = order.indexOf(b);
@@ -1557,7 +1559,7 @@ async function resolveBloggerStreams(providerUrl, metaInfo) {
     const limit = Math.min(itagList.length, 2);
     for (let i = 0; i < limit; i++) {
       const itag = itagList[i];
-      const qLabel = itag === 37 ? "1080p" : itag === 22 ? "720p" : itag === 18 ? "360p" : "MP4";
+      const qLabel = itag === 37 ? "1080p" : "720p";
       const hdrs = {
         "User-Agent": USER_AGENT,
         Referer: "https://www.blogger.com/",
@@ -1572,8 +1574,7 @@ async function resolveBloggerStreams(providerUrl, metaInfo) {
           bingeGroup: "stp-" + metaInfo.slug + "-bg-" + qLabel,
           localProxy: {
             enabled: true,
-            mode: "prefix-skip",
-            skipBytes: 0,
+            mode: "http-headers",
             contentType: "video/mp4",
             headers: hdrs,
           },
@@ -1629,7 +1630,8 @@ async function resolveVkStreams(providerUrl, metaInfo) {
     let m;
     const mp4s = [];
     while ((m = mp4Re.exec(text)) !== null) {
-      mp4s.push({ q: parseInt(m[1], 10), u: unesc(m[2]) });
+      const q = parseInt(m[1], 10);
+      if (q >= 720) mp4s.push({ q, u: unesc(m[2]) });
     }
     mp4s.sort((a, b) => b.q - a.q);
     if (mp4s.length > 0) {
@@ -1704,8 +1706,7 @@ async function resolveGoogleDriveStreams(providerUrl, metaInfo) {
         bingeGroup: "stp-" + metaInfo.slug + "-gr",
         localProxy: {
           enabled: true,
-          mode: "prefix-skip",
-          skipBytes: 0,
+          mode: "http-headers",
           contentType: "video/mp4",
           headers: { "User-Agent": USER_AGENT },
         },
