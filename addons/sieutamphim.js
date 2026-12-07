@@ -19,7 +19,7 @@ const FALLBACK_PROXY_URLS = [
   "https://get.sieutamphim.site",
 ];
 const FALLBACK_PROXY_SECRET = "sieutamphim_secret_proxy_key_2026";
-const FALLBACK_IMG_BASE = "https://img.sieutamphim.art";
+const FALLBACK_IMG_BASE = "https://server.sieutamphim.art";
 const DEFAULT_TMDB_BASE = "https://api.themoviedb.org/3";
 const DEFAULT_TMDB_KEY = "b97222227e0440713868b5d5b71898b0";
 const PAGE_SIZE = 42;
@@ -42,7 +42,7 @@ const SEARCH_EXTRA = [
 
 const manifest = {
   id: "community.sieutamphim.local",
-  version: "1.0.0",
+  version: "1.0.1",
   name: "Nothing-P • Siêu Tầm Phim",
   description:
     "Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (tự động định tuyến cổng chính thức, phát MP4/HLS trực tiếp qua Local Proxy)",
@@ -664,17 +664,28 @@ async function bootstrapSession() {
   return { baseUrl: cfg.mainUrl, cookie: "" };
 }
 
+function safeAsciiUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "";
+  try {
+    return encodeURI(decodeURI(s));
+  } catch (_) {
+    return s.replace(/[^\x20-\x7e]/g, (ch) => encodeURIComponent(ch));
+  }
+}
+
 async function fetchSiteText(session, pathOrUrl, referer) {
-  const url = /^https?:\/\//i.test(pathOrUrl)
+  const rawUrl = /^https?:\/\//i.test(pathOrUrl)
     ? pathOrUrl
     : session.baseUrl + (pathOrUrl.startsWith("/") ? pathOrUrl : "/" + pathOrUrl);
+  const url = safeAsciiUrl(rawUrl);
   const headers = {
     "User-Agent": USER_AGENT,
     Accept: "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
     "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
   };
   if (session.cookie) headers.Cookie = session.cookie;
-  if (referer) headers.Referer = referer;
+  if (referer) headers.Referer = safeAsciiUrl(referer);
   const res = await fetch(url, { headers });
   if (!res.ok) return { ok: false, status: res.status, text: "" };
   return { ok: true, status: res.status, text: await res.text() };
@@ -687,12 +698,15 @@ async function fetchSiteText(session, pathOrUrl, referer) {
 function resolvePosterUrl(rawUrl, baseUrl) {
   const s = String(rawUrl || "").trim();
   if (!s) return "";
+  const activeBase = (baseUrl || FALLBACK_IMG_BASE).replace(/\/+$/, "");
   if (/^https?:\/\//i.test(s)) {
-    return s.replace(/^https?:\/\/(?:www\.)?sieutamphim\.cloud\b/i, FALLBACK_IMG_BASE);
+    return s.replace(
+      /^https?:\/\/(?:(?:www|www1)\.)?sieutamphim\.cloud\b|^https?:\/\/img\.sieutamphim\.art\b/i,
+      activeBase
+    );
   }
   if (s.startsWith("//")) return "https:" + s;
-  if (s.startsWith("/wp-content/")) return FALLBACK_IMG_BASE + s;
-  return baseUrl + (s.startsWith("/") ? s : "/" + s);
+  return activeBase + (s.startsWith("/") ? s : "/" + s);
 }
 
 function extractSlugFromHref(href) {
@@ -1000,7 +1014,7 @@ async function resolveEmbedPhp(session, embedPhpPath, watchUrl) {
     r.text.match(/data-payload="([^"]+)"/i) ||
     r.text.match(/name="player-payload"\s+content="([^"]+)"/i);
   if (!m || !m[1]) return "";
-  const decoded = rot13(safeAtob(m[1]));
+  const decoded = decodeHtml(rot13(safeAtob(m[1])));
   return decoded.replace(
     /^https?:\/\/(?:short\.ink|short\.icu|abyssplayer\.com|player\.abyssplayer\.com|play\.abyssplayer\.com)\//i,
     "https://abysscdn.com/"
@@ -1190,6 +1204,133 @@ async function resolveLoadVidStreams(providerUrl, session, metaInfo) {
         }
       }
     }
+  } catch (_) {}
+  return streams;
+}
+
+async function resolveVsmovStreams(providerUrl, metaInfo) {
+  const streams = [];
+  try {
+    const m = providerUrl.match(/^(https?:\/\/[^/]+)\/video\/([a-zA-Z0-9-]+)/i);
+    if (!m) return streams;
+    const vsOrigin = m[1];
+    const uuid = m[2];
+    const masterUrl = vsOrigin + "/stream/" + uuid + "/master.m3u8";
+    const audioTag = metaInfo.audioLabel ? " • " + metaInfo.audioLabel : "";
+    streams.push({
+      name: "Nothing-P • STP\nVS HLS",
+      title: metaInfo.displayTitle + "\nVS Server • HLS" + audioTag,
+      url: masterUrl,
+      behaviorHints: {
+        notWebReady: false,
+        bingeGroup: "stp-" + metaInfo.slug + "-vs",
+        localProxy: {
+          enabled: true,
+          mode: "hls-rewrite",
+          autoUnwrapTs: true,
+          headers: {
+            "User-Agent": USER_AGENT,
+            Referer: vsOrigin + "/",
+          },
+        },
+      },
+    });
+  } catch (_) {}
+  return streams;
+}
+
+async function resolveVidHoldStreams(providerUrl, metaInfo) {
+  const streams = [];
+  try {
+    const m = providerUrl.match(/^(https?:\/\/[^/]+)\/e\/([a-zA-Z0-9_-]+)/i);
+    if (!m) return streams;
+    const vhOrigin = m[1];
+    const code = m[2];
+    const m3u8Url = vhOrigin + "/api/stream/" + code;
+    const audioTag = metaInfo.audioLabel ? " • " + metaInfo.audioLabel : "";
+    streams.push({
+      name: "Nothing-P • STP\nVH HLS",
+      title: metaInfo.displayTitle + "\nVH Server • HLS" + audioTag,
+      url: m3u8Url,
+      behaviorHints: {
+        notWebReady: false,
+        bingeGroup: "stp-" + metaInfo.slug + "-vh",
+        localProxy: {
+          enabled: true,
+          mode: "hls-rewrite",
+          headers: {
+            "User-Agent": USER_AGENT,
+            Referer: vhOrigin + "/e/" + code,
+          },
+        },
+      },
+    });
+  } catch (_) {}
+  return streams;
+}
+
+async function resolveOkRuStreams(providerUrl, metaInfo) {
+  const streams = [];
+  try {
+    const res = await fetch(providerUrl, {
+      headers: { "User-Agent": USER_AGENT, Accept: "text/html,*/*;q=0.8" },
+    });
+    if (!res.ok) return streams;
+    const html = await res.text();
+    const dm = html.match(/data-options="([^"]+)"/i);
+    if (!dm || !dm[1]) return streams;
+    const opts = JSON.parse(decodeHtml(dm[1]));
+    const meta = opts && opts.flashvars && opts.flashvars.metadata
+      ? JSON.parse(opts.flashvars.metadata)
+      : null;
+    if (!meta) return streams;
+    const hlsUrl = meta.ondemandHls || meta.hlsManifestUrl || "";
+    const audioTag = metaInfo.audioLabel ? " • " + metaInfo.audioLabel : "";
+    if (hlsUrl) {
+      streams.push({
+        name: "Nothing-P • STP\nOK HLS",
+        title: metaInfo.displayTitle + "\nOK Server • HLS" + audioTag,
+        url: hlsUrl,
+        behaviorHints: {
+          notWebReady: false,
+          bingeGroup: "stp-" + metaInfo.slug + "-ok",
+          localProxy: {
+            enabled: true,
+            mode: "hls-rewrite",
+            headers: { "User-Agent": USER_AGENT, Referer: "https://ok.ru/" },
+          },
+        },
+      });
+    }
+  } catch (_) {}
+  return streams;
+}
+
+async function resolveGanJingStreams(providerUrl, metaInfo) {
+  const streams = [];
+  try {
+    const res = await fetch(providerUrl, {
+      headers: { "User-Agent": USER_AGENT, Accept: "text/html,*/*;q=0.8" },
+    });
+    if (!res.ok) return streams;
+    const html = await res.text();
+    const m = html.match(/https?:\/\/[^"'\s\\<>]+master\.m3u8[^"'\s\\<>]*/i);
+    if (!m || !m[0]) return streams;
+    const audioTag = metaInfo.audioLabel ? " • " + metaInfo.audioLabel : "";
+    streams.push({
+      name: "Nothing-P • STP\nGJ HLS",
+      title: metaInfo.displayTitle + "\nGJ Server • HLS" + audioTag,
+      url: m[0],
+      behaviorHints: {
+        notWebReady: false,
+        bingeGroup: "stp-" + metaInfo.slug + "-gj",
+        localProxy: {
+          enabled: true,
+          mode: "hls-rewrite",
+          headers: { "User-Agent": USER_AGENT, Referer: "https://www.ganjingworld.com/" },
+        },
+      },
+    });
   } catch (_) {}
   return streams;
 }
@@ -1633,11 +1774,18 @@ async function handleStream({ type, id, env }) {
     // Build ordered server watch URLs for this movie/episode
     const serverCodes =
       detail.servers && detail.servers.length > 0 ? detail.servers.slice() : ["hx", "lv"];
-    // Prefer hx first (direct 1080p/720p MP4), then lv (HLS)
-    serverCodes.sort((a, b) => {
-      const rank = (s) => (s === "hx" ? 0 : s === "lv" ? 1 : 2);
-      return rank(a) - rank(b);
-    });
+    const rankSrv = (s) => {
+      const k = String(s || "").toLowerCase();
+      if (k === "kp") return 0;
+      if (k === "hx") return 1;
+      if (k === "lv") return 2;
+      if (k === "vs") return 3;
+      if (k === "vh") return 4;
+      if (k === "ok") return 5;
+      if (k === "gj") return 6;
+      return 9;
+    };
+    serverCodes.sort((a, b) => rankSrv(a) - rankSrv(b));
 
     const epTag = isSeries ? String(episodeNum) : "Full";
     const candidateWatchPaths = [];
@@ -1651,13 +1799,14 @@ async function handleStream({ type, id, env }) {
       }
     };
 
-    for (let i = 0; i < serverCodes.length; i++) {
-      const code = String(serverCodes[i]).toLowerCase();
-      if (code === "vc") continue; // vevocloud is currently offline (521)
-      addPath(detailPath + "tap-" + epTag + "-" + code + "-server");
-    }
+    // Start with the official watch link for movies so dropdown discovers exact episode slugs (e.g. tap-Tập%20Full-vs-server)
     if (!isSeries && detail.watchPath) {
       addPath(detail.watchPath);
+    }
+    for (let i = 0; i < serverCodes.length; i++) {
+      const code = String(serverCodes[i]).toLowerCase();
+      if (code === "vc" || code === "gr") continue;
+      addPath(detailPath + "tap-" + epTag + "-" + code + "-server");
     }
 
     const displayTitle = isSeries
@@ -1678,9 +1827,9 @@ async function handleStream({ type, id, env }) {
       if (!wRes.ok || !wRes.text) continue;
       const parsed = parseWatchPage(wRes.text);
 
-      // Discover any additional servers listed in dropdown for this episode
+      // Discover all servers listed in dropdown for this episode
       for (let j = 0; j < parsed.servers.length; j++) {
-        if (parsed.servers[j].code !== "vc") {
+        if (parsed.servers[j].code !== "vc" && parsed.servers[j].code !== "gr") {
           addPath(parsed.servers[j].path);
         }
       }
@@ -1701,11 +1850,25 @@ async function handleStream({ type, id, env }) {
       } else if (/loadvid\.com/i.test(providerUrl)) {
         const lvStreams = await resolveLoadVidStreams(providerUrl, session, metaInfo);
         for (let k = 0; k < lvStreams.length; k++) allStreams.push(lvStreams[k]);
+      } else if (/streamvsmov\.com\/video\//i.test(providerUrl)) {
+        const vsStreams = await resolveVsmovStreams(providerUrl, metaInfo);
+        for (let k = 0; k < vsStreams.length; k++) allStreams.push(vsStreams[k]);
+      } else if (/vidhold\.com\/e\//i.test(providerUrl)) {
+        const vhStreams = await resolveVidHoldStreams(providerUrl, metaInfo);
+        for (let k = 0; k < vhStreams.length; k++) allStreams.push(vhStreams[k]);
+      } else if (/ok\.ru\/videoembed\//i.test(providerUrl)) {
+        const okStreams = await resolveOkRuStreams(providerUrl, metaInfo);
+        for (let k = 0; k < okStreams.length; k++) allStreams.push(okStreams[k]);
+      } else if (/ganjingworld\.com\/embed\//i.test(providerUrl)) {
+        const gjStreams = await resolveGanJingStreams(providerUrl, metaInfo);
+        for (let k = 0; k < gjStreams.length; k++) allStreams.push(gjStreams[k]);
       } else if (/\.m3u8(?:$|\?)/i.test(providerUrl)) {
+        const cleanM3u8 = providerUrl.replace(/[?&]autoplay=1\b/i, "");
+        const srvLabel = /kkphim/i.test(cleanM3u8) ? "KP Server" : "Direct HLS";
         allStreams.push({
-          name: "Nothing-P • STP\nHLS",
-          title: displayTitle + "\nDirect HLS" + (detail.audioLabel ? " • " + detail.audioLabel : ""),
-          url: providerUrl,
+          name: "Nothing-P • STP\n" + (/kkphim/i.test(cleanM3u8) ? "KP 1080p" : "HLS"),
+          title: displayTitle + "\n" + srvLabel + " • HLS" + (detail.audioLabel ? " • " + detail.audioLabel : ""),
+          url: cleanM3u8,
           behaviorHints: {
             notWebReady: false,
             bingeGroup: "stp-" + slug + "-hls",
