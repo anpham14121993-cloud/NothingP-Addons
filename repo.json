@@ -11,6 +11,15 @@
       "types": ["movie", "series"],
       "entry": "addons/fiml4k.js",
       "icon": "https://fiml4k.fun/favicon.ico"
+    },
+    {
+      "id": "community.sieutamphim.local",
+      "name": "Nothing-P • Siêu Tầm Phim",
+      "version": "1.0.0",
+      "description": "Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (tự động định tuyến cổng chính thức, phát MP4/HLS trực tiếp qua Local Proxy)",
+      "types": ["movie", "series"],
+      "entry": "addons/sieutamphim.js",
+      "icon": "https://img.sieutamphim.art/wp-content/uploads/2025/03/cropped-favicon-192x192.png"
     }
   ]
 }
