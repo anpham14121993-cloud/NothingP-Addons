@@ -42,7 +42,7 @@ const SEARCH_EXTRA = [
 
 const manifest = {
   id: "community.sieutamphim.local",
-  version: "1.0.1",
+  version: "1.0.2",
   name: "Nothing-P • Siêu Tầm Phim",
   description:
     "Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (tự động định tuyến cổng chính thức, phát MP4/HLS trực tiếp qua Local Proxy)",
@@ -1339,6 +1339,69 @@ async function resolveGanJingStreams(providerUrl, metaInfo) {
   return streams;
 }
 
+async function resolveNguonCStreams(providerUrl, metaInfo) {
+  const streams = [];
+  try {
+    const cleanUrl = String(providerUrl || "").replace(/[?&]autoplay=1\b/i, "");
+    const m = cleanUrl.match(/^(https?:\/\/[^/]+)\//i);
+    if (!m) return streams;
+    const ncOrigin = m[1];
+    const safariUa =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+    const res = await fetch(cleanUrl, {
+      method: "POST",
+      headers: {
+        "User-Agent": safariUa,
+        "Content-Type": "application/json",
+        Accept: "*/*",
+        Origin: ncOrigin,
+        Referer: cleanUrl,
+      },
+      body: JSON.stringify({
+        action: "bootstrap",
+        referrer: FALLBACK_MAIN_URL + "/",
+        frame_origins: [FALLBACK_MAIN_URL],
+        request_grant: true,
+        playlist_format: "hls",
+        pretty_url: true,
+        path_chunks: true,
+        bootstrap_format: "json",
+      }),
+    });
+    if (!res.ok) return streams;
+    const data = await res.json();
+    const playlistUrl = data && data.preissued && data.preissued.playlist;
+    if (!playlistUrl) return streams;
+
+    const audioTag = metaInfo.audioLabel ? " • " + metaInfo.audioLabel : "";
+    streams.push({
+      name: "Nothing-P • STP\nNC HLS",
+      title: metaInfo.displayTitle + "\nNC Server • HLS" + audioTag,
+      url: playlistUrl,
+      behaviorHints: {
+        notWebReady: false,
+        bingeGroup: "stp-" + metaInfo.slug + "-nc",
+        proxyHeaders: {
+          request: {
+            "User-Agent": safariUa,
+            Referer: ncOrigin + "/",
+          },
+        },
+        localProxy: {
+          enabled: true,
+          mode: "hls-rewrite",
+          autoUnwrapTs: true,
+          headers: {
+            "User-Agent": safariUa,
+            Referer: ncOrigin + "/",
+          },
+        },
+      },
+    });
+  } catch (_) {}
+  return streams;
+}
+
 // ============================================================
 // Cross-Addon TMDB / IMDb Resolution with Identity Hard-Gate
 // ============================================================
@@ -1781,12 +1844,13 @@ async function handleStream({ type, id, env }) {
     const rankSrv = (s) => {
       const k = String(s || "").toLowerCase();
       if (k === "kp") return 0;
-      if (k === "hx") return 1;
-      if (k === "lv") return 2;
-      if (k === "vs") return 3;
-      if (k === "vh") return 4;
-      if (k === "ok") return 5;
-      if (k === "gj") return 6;
+      if (k === "nc") return 1;
+      if (k === "hx") return 2;
+      if (k === "lv") return 3;
+      if (k === "vs") return 4;
+      if (k === "vh") return 5;
+      if (k === "ok") return 6;
+      if (k === "gj") return 7;
       return 9;
     };
     serverCodes.sort((a, b) => rankSrv(a) - rankSrv(b));
@@ -1854,6 +1918,9 @@ async function handleStream({ type, id, env }) {
       } else if (/loadvid\.com/i.test(providerUrl)) {
         const lvStreams = await resolveLoadVidStreams(providerUrl, session, metaInfo);
         for (let k = 0; k < lvStreams.length; k++) allStreams.push(lvStreams[k]);
+      } else if (/streamc\.xyz\/embed\.php/i.test(providerUrl)) {
+        const ncStreams = await resolveNguonCStreams(providerUrl, metaInfo);
+        for (let k = 0; k < ncStreams.length; k++) allStreams.push(ncStreams[k]);
       } else if (/streamvsmov\.com\/video\//i.test(providerUrl)) {
         const vsStreams = await resolveVsmovStreams(providerUrl, metaInfo);
         for (let k = 0; k < vsStreams.length; k++) allStreams.push(vsStreams[k]);
