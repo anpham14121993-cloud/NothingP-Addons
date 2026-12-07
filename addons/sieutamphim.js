@@ -1356,6 +1356,9 @@ async function resolveNguonCStreams(providerUrl, metaInfo) {
         Accept: "*/*",
         Origin: ncOrigin,
         Referer: cleanUrl,
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
       },
       body: JSON.stringify({
         action: "bootstrap",
