@@ -42,7 +42,7 @@ const SEARCH_EXTRA = [
 
 const manifest = {
   id: "community.sieutamphim.local",
-  version: "1.0.6",
+  version: "1.0.7",
   name: "Nothing-P • Siêu Tầm Phim",
   description:
     "Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (tự động định tuyến cổng chính thức, hỗ trợ đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)",
@@ -1103,9 +1103,10 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
       if (cands.length === 0) continue;
 
       let chosen = cands[0];
-      let bestMs = 0;
+      let bestKbps = 0;
 
-      // Early-exit 64KB Range probe on device network when >= 2 mirrors exist
+      // Early-exit 512KB Range probe on device network when >= 2 mirrors exist
+      // (512KB separates true >1 MB/s nodes from slow ~150 KB/s nodes without false ⚡)
       if (cands.length >= 2) {
         let minMs = 999999;
         for (let k = 0; k < cands.length; k++) {
@@ -1116,18 +1117,18 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
               headers: {
                 "User-Agent": USER_AGENT,
                 Referer: "https://abysscdn.com/",
-                Range: "bytes=0-65535",
+                Range: "bytes=0-524287",
               },
             });
             if (pr.status === 206 || pr.status === 200) {
               if (typeof pr.text === "function") await pr.text();
-              const ms = Date.now() - t0;
+              const ms = Math.max(1, Date.now() - t0);
               if (ms < minMs) {
                 minMs = ms;
                 chosen = cand;
-                bestMs = ms;
+                bestKbps = Math.round((512 * 1000) / ms);
               }
-              if (ms < 1600) break; // Fast node found -> early exit
+              if (ms < 1500) break; // True fast node (>340 KB/s incl. TTFB) -> early exit
             }
           } catch (_) {}
         }
@@ -1138,8 +1139,14 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
       const qual = String(src.label || "HD");
       const codecTag = String(src.codec || "h264").toUpperCase();
       const sizeStr = formatBytes(src.size);
-      const fastBadge = bestMs > 0 ? " ⚡" : "";
-      const speedTag = bestMs > 0 ? " • ⚡ " + (bestMs / 1000).toFixed(1) + "s" : "";
+      const fastBadge = bestKbps > 0 ? " ⚡" : "";
+      const speedStr =
+        bestKbps >= 1024
+          ? (bestKbps / 1024).toFixed(1) + " MB/s"
+          : bestKbps > 0
+          ? bestKbps + " KB/s"
+          : "";
+      const speedTag = speedStr ? " • ⚡ " + speedStr : "";
       const titleLines = [
         metaInfo.displayTitle,
         "HX Server • MP4 " +
@@ -1164,7 +1171,8 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
           },
           localProxy: {
             enabled: true,
-            mode: "http-headers",
+            mode: "prefix-skip",
+            skipBytes: 0,
             contentType: "video/mp4",
             headers: {
               "User-Agent": USER_AGENT,
@@ -1599,7 +1607,8 @@ async function resolveBloggerStreams(providerUrl, metaInfo) {
           bingeGroup: "stp-" + metaInfo.slug + "-bg-" + qLabel,
           localProxy: {
             enabled: true,
-            mode: "http-headers",
+            mode: "prefix-skip",
+            skipBytes: 0,
             contentType: "video/mp4",
             headers: hdrs,
           },
@@ -1730,7 +1739,8 @@ async function resolveGoogleDriveStreams(providerUrl, metaInfo) {
         bingeGroup: "stp-" + metaInfo.slug + "-gr",
         localProxy: {
           enabled: true,
-          mode: "http-headers",
+          mode: "prefix-skip",
+          skipBytes: 0,
           contentType: "video/mp4",
           headers: { "User-Agent": USER_AGENT },
         },
