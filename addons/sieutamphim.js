@@ -42,10 +42,10 @@ const SEARCH_EXTRA = [
 
 const manifest = {
   id: "community.sieutamphim.local",
-  version: "1.0.2",
+  version: "1.0.3",
   name: "Nothing-P • Siêu Tầm Phim",
   description:
-    "Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (tự động định tuyến cổng chính thức, phát MP4/HLS trực tiếp qua Local Proxy)",
+    "Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (tự động định tuyến cổng chính thức, hỗ trợ đa server NC/FS/HX/LV/KP/VS/VH/OK/GJ)",
   idPrefixes: ["stp", "tmdb", "imdb", "tt"],
   resources: [
     "catalog",
@@ -1405,6 +1405,97 @@ async function resolveNguonCStreams(providerUrl, metaInfo) {
   return streams;
 }
 
+async function resolveF4Stream(providerUrl, session, metaInfo) {
+  const streams = [];
+  try {
+    const embedUrl = String(providerUrl || "").trim();
+    if (!embedUrl) return streams;
+    const safariUa =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+    const refBase =
+      (session && session.baseUrl ? session.baseUrl : FALLBACK_MAIN_URL) + "/";
+
+    const r1 = await fetch(embedUrl, {
+      headers: {
+        "User-Agent": safariUa,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        Referer: refBase,
+        "Sec-Fetch-Dest": "iframe",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "cross-site",
+      },
+    });
+    if (!r1.ok) return streams;
+    const finalEmbedUrl = r1.url && /^https?:\/\//i.test(r1.url) ? r1.url : embedUrl;
+    const om = finalEmbedUrl.match(/^(https?:\/\/[^/]+)/i);
+    if (!om) return streams;
+    const f4sOrigin = om[1];
+
+    const html = await r1.text();
+    let apiPath = "";
+    const apiMatch = html.match(/data-api="([^"]+)"/i);
+    if (apiMatch && apiMatch[1]) {
+      apiPath = decodeHtml(apiMatch[1]);
+    } else {
+      const vidMatch = html.match(/data-video-id="([^"]+)"/i);
+      if (vidMatch && vidMatch[1]) apiPath = "/api/play/" + vidMatch[1];
+    }
+    if (!apiPath) return streams;
+
+    const sep = apiPath.indexOf("?") === -1 ? "?" : "&";
+    const baseApi = /^https?:\/\//i.test(apiPath) ? apiPath : f4sOrigin + apiPath;
+    const apiUrl =
+      baseApi + sep + "ab=0&ad=1&n=1&sb=1&r=" + encodeURIComponent(refBase);
+
+    const apiHeaders = {
+      "User-Agent": safariUa,
+      Accept: "application/json",
+      Referer: finalEmbedUrl,
+      Origin: f4sOrigin,
+      "Sec-Fetch-Dest": "empty",
+      "Sec-Fetch-Mode": "cors",
+      "Sec-Fetch-Site": "same-origin",
+    };
+    const sc = r1.headers && r1.headers.get ? r1.headers.get("set-cookie") : "";
+    if (sc) apiHeaders.Cookie = String(sc).split(";")[0];
+
+    const r2 = await fetch(apiUrl, { headers: apiHeaders });
+    if (!r2.ok) return streams;
+    const data = await r2.json();
+    const rawStream = data && (data.src || data.url);
+    if (!rawStream) return streams;
+    const streamUrl = /^https?:\/\//i.test(rawStream)
+      ? rawStream
+      : f4sOrigin + rawStream;
+    const isFile = data.type === "file" || /\.mp4(?:$|\?)/i.test(streamUrl);
+    const audioTag = metaInfo.audioLabel ? " • " + metaInfo.audioLabel : "";
+
+    streams.push({
+      name: "Nothing-P • STP\n" + (isFile ? "FS MP4" : "FS HLS"),
+      title:
+        metaInfo.displayTitle +
+        "\nFS / F4S Server • " +
+        (isFile ? "MP4" : "HLS") +
+        audioTag,
+      url: streamUrl,
+      behaviorHints: {
+        notWebReady: isFile,
+        bingeGroup: "stp-" + metaInfo.slug + "-fs",
+        localProxy: {
+          enabled: true,
+          mode: isFile ? "http-headers" : "hls-rewrite",
+          autoUnwrapTs: !isFile,
+          headers: {
+            "User-Agent": safariUa,
+            Referer: f4sOrigin + "/",
+          },
+        },
+      },
+    });
+  } catch (_) {}
+  return streams;
+}
+
 // ============================================================
 // Cross-Addon TMDB / IMDb Resolution with Identity Hard-Gate
 // ============================================================
@@ -1848,12 +1939,13 @@ async function handleStream({ type, id, env }) {
       const k = String(s || "").toLowerCase();
       if (k === "kp") return 0;
       if (k === "nc") return 1;
-      if (k === "hx") return 2;
-      if (k === "lv") return 3;
-      if (k === "vs") return 4;
-      if (k === "vh") return 5;
-      if (k === "ok") return 6;
-      if (k === "gj") return 7;
+      if (k === "fs" || k === "f4s") return 2;
+      if (k === "hx") return 3;
+      if (k === "lv") return 4;
+      if (k === "vs") return 5;
+      if (k === "vh") return 6;
+      if (k === "ok") return 7;
+      if (k === "gj") return 8;
       return 9;
     };
     serverCodes.sort((a, b) => rankSrv(a) - rankSrv(b));
@@ -1924,6 +2016,9 @@ async function handleStream({ type, id, env }) {
       } else if (/streamc\.xyz\/embed\.php/i.test(providerUrl)) {
         const ncStreams = await resolveNguonCStreams(providerUrl, metaInfo);
         for (let k = 0; k < ncStreams.length; k++) allStreams.push(ncStreams[k]);
+      } else if (/(?:[a-z0-9-]+\.)?(?:f4scdn\.com|f4splay\.vip|f4stream\.com|f4s\.top)\/e\//i.test(providerUrl)) {
+        const fsStreams = await resolveF4Stream(providerUrl, session, metaInfo);
+        for (let k = 0; k < fsStreams.length; k++) allStreams.push(fsStreams[k]);
       } else if (/streamvsmov\.com\/video\//i.test(providerUrl)) {
         const vsStreams = await resolveVsmovStreams(providerUrl, metaInfo);
         for (let k = 0; k < vsStreams.length; k++) allStreams.push(vsStreams[k]);
