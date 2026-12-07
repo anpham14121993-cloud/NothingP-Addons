@@ -42,7 +42,7 @@ const SEARCH_EXTRA = [
 
 const manifest = {
   id: "community.sieutamphim.local",
-  version: "1.0.5",
+  version: "1.0.6",
   name: "Nothing-P • Siêu Tầm Phim",
   description:
     "Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (tự động định tuyến cổng chính thức, hỗ trợ đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)",
@@ -1047,62 +1047,110 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
     if (!mp4 || !Array.isArray(mp4.sources)) return streams;
 
     const domains = Array.isArray(mp4.domains) ? mp4.domains : [];
-    // Group by resolution label, prefer h264 over av1 for broadest player compatibility
-    const byLabel = {};
+    // Group mirrors by resolution label; auto-select fastest node when >= 2 mirrors exist
+    const groupsByLabel = {};
+    const labelList = [];
     for (let i = 0; i < mp4.sources.length; i++) {
       const s = mp4.sources[i];
       if (!s || !s.size) continue;
       const lbl = String(s.label || "HD");
-      const prev = byLabel[lbl];
-      if (
-        !prev ||
-        (prev.codec === "av1" && s.codec !== "av1") ||
-        (prev.codec === s.codec && !prev.status && s.status)
-      ) {
-        byLabel[lbl] = s;
+      if (!groupsByLabel[lbl]) {
+        groupsByLabel[lbl] = [];
+        labelList.push(lbl);
       }
+      groupsByLabel[lbl].push(s);
     }
 
     const orderVal = (lbl) => {
       const n = parseInt(String(lbl), 10);
       return isNaN(n) ? 0 : n;
     };
-    const picked = Object.values(byLabel).sort(
-      (a, b) => orderVal(b.label) - orderVal(a.label)
-    );
+    labelList.sort((a, b) => orderVal(b) - orderVal(a));
 
-    for (let i = 0; i < picked.length; i++) {
-      const src = picked[i];
-      const dom =
-        domains.find((d) => src.sub && d.indexOf(src.sub) !== -1) || domains[0];
-      if (!dom) continue;
+    const audioTag = metaInfo.audioLabel ? " • " + metaInfo.audioLabel : "";
 
-      const urlPath =
-        "/mp4/" +
-        datas.md5_id +
-        "/" +
-        src.res_id +
-        "/" +
-        src.size +
-        "?v=" +
-        datas.slug;
-      const enc = abyssEncryptSoraPath(urlPath, src.size);
-      const mp4Url = "https://" + dom + "/sora/" + src.size + "/" + enc;
+    for (let i = 0; i < labelList.length; i++) {
+      const lbl = labelList[i];
+      let list = groupsByLabel[lbl] || [];
+      const nonAv1 = list.filter((x) => String(x.codec || "").toLowerCase() !== "av1");
+      if (nonAv1.length > 0) list = nonAv1;
+      const active = list.filter((x) => x.status);
+      if (active.length > 0) list = active;
 
+      const seenSub = {};
+      const cands = [];
+      for (let j = 0; j < list.length; j++) {
+        const src = list[j];
+        const dom =
+          domains.find((d) => src.sub && d.indexOf(src.sub) !== -1) || domains[0];
+        if (!dom) continue;
+        const key = (src.sub || dom) + ":" + src.res_id;
+        if (seenSub[key]) continue;
+        seenSub[key] = true;
+        const urlPath =
+          "/mp4/" +
+          datas.md5_id +
+          "/" +
+          src.res_id +
+          "/" +
+          src.size +
+          "?v=" +
+          datas.slug;
+        const enc = abyssEncryptSoraPath(urlPath, src.size);
+        cands.push({ src, dom, mp4Url: "https://" + dom + "/sora/" + src.size + "/" + enc });
+        if (cands.length >= 3) break;
+      }
+      if (cands.length === 0) continue;
+
+      let chosen = cands[0];
+      let bestMs = 0;
+
+      // Early-exit 64KB Range probe on device network when >= 2 mirrors exist
+      if (cands.length >= 2) {
+        let minMs = 999999;
+        for (let k = 0; k < cands.length; k++) {
+          const cand = cands[k];
+          const t0 = Date.now();
+          try {
+            const pr = await fetch(cand.mp4Url, {
+              headers: {
+                "User-Agent": USER_AGENT,
+                Referer: "https://abysscdn.com/",
+                Range: "bytes=0-65535",
+              },
+            });
+            if (pr.status === 206 || pr.status === 200) {
+              if (typeof pr.text === "function") await pr.text();
+              const ms = Date.now() - t0;
+              if (ms < minMs) {
+                minMs = ms;
+                chosen = cand;
+                bestMs = ms;
+              }
+              if (ms < 1600) break; // Fast node found -> early exit
+            }
+          } catch (_) {}
+        }
+      }
+
+      const src = chosen.src;
+      const mp4Url = chosen.mp4Url;
       const qual = String(src.label || "HD");
       const codecTag = String(src.codec || "h264").toUpperCase();
       const sizeStr = formatBytes(src.size);
-      const audioTag = metaInfo.audioLabel ? " • " + metaInfo.audioLabel : "";
+      const fastBadge = bestMs > 0 ? " ⚡" : "";
+      const speedTag = bestMs > 0 ? " • ⚡ " + (bestMs / 1000).toFixed(1) + "s" : "";
       const titleLines = [
         metaInfo.displayTitle,
         "HX Server • MP4 " +
           codecTag +
           (sizeStr ? " • " + sizeStr : "") +
+          speedTag +
           audioTag,
       ];
 
       streams.push({
-        name: "Nothing-P • STP\n" + qual,
+        name: "Nothing-P • STP\n" + qual + fastBadge,
         title: titleLines.join("\n"),
         url: mp4Url,
         behaviorHints: {
