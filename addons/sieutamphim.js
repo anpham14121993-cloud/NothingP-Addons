@@ -42,7 +42,7 @@ const SEARCH_EXTRA = [
 
 const manifest = {
   id: "community.sieutamphim.local",
-  version: "1.0.4",
+  version: "1.0.5",
   name: "Nothing-P • Siêu Tầm Phim",
   description:
     "Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (tự động định tuyến cổng chính thức, hỗ trợ đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)",
@@ -701,7 +701,7 @@ function resolvePosterUrl(rawUrl, baseUrl) {
   const activeBase = (baseUrl || FALLBACK_IMG_BASE).replace(/\/+$/, "");
   if (/^https?:\/\//i.test(s)) {
     return s.replace(
-      /^https?:\/\/(?:(?:www|www1)\.)?sieutamphim\.cloud\b|^https?:\/\/img\.sieutamphim\.art\b/i,
+      /^https?:\/\/(?:[a-z0-9-]+\.)?sieutamphim\.[a-z]{2,}\b/i,
       activeBase
     );
   }
