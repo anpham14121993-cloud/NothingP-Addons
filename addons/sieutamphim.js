@@ -42,7 +42,7 @@ const SEARCH_EXTRA = [
 
 const manifest = {
   id: "community.sieutamphim.local",
-  version: "1.0.11",
+  version: "1.0.12",
   name: "Nothing-P • Siêu Tầm Phim",
   description:
     "Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (tự động định tuyến cổng chính thức, hỗ trợ đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)",
@@ -1048,8 +1048,8 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
 
     const domains = Array.isArray(mp4.domains) ? mp4.domains : [];
     const fristDatas = Array.isArray(mp4.fristDatas) ? mp4.fristDatas : [];
-    const hasFristData = (src) =>
-      fristDatas.some(
+    const findFristData = (src) =>
+      fristDatas.find(
         (f) =>
           f &&
           f.url &&
@@ -1057,9 +1057,10 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
           Number(f.size) === Number(src.size) &&
           Number(f.res_id) === Number(src.res_id) &&
           (!f.codec || String(f.codec).toLowerCase() === String(src.codec || "h264").toLowerCase())
-      );
+      ) || null;
+    const hasFristData = (src) => Boolean(findFristData(src));
     const hasR2Source = (src) =>
-      Boolean(src && src.url && src.path && Number(src.partSize) > 0);
+      Boolean(src && src.url && src.path && Number(src.partSize) > 0 && /^https?:\/\//i.test(src.url));
     // Group mirrors by resolution label; prioritize official AbyssCDN order (R2 > fristDatas > smaller size)
     const groupsByLabel = {};
     const labelList = [];
@@ -1103,12 +1104,15 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
       const cands = [];
       for (let j = 0; j < list.length; j++) {
         const src = list[j];
+        const isR2 = hasR2Source(src);
         const dom =
           domains.find((d) => src.sub && d.indexOf(src.sub) !== -1) || domains[0];
-        if (!dom) continue;
-        const key = (src.sub || dom) + ":" + src.res_id;
+        if (!isR2 && !dom) continue;
+        const key = (isR2 ? src.path : src.sub || dom) + ":" + src.res_id + ":" + src.size;
         if (seenSub[key]) continue;
         seenSub[key] = true;
+        const fd = findFristData(src);
+        const fallbackDom = dom || String(src.url).replace(/^https?:\/\//i, "").split("/")[0];
         const urlPath =
           "/mp4/" +
           datas.md5_id +
@@ -1119,8 +1123,51 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
           "?v=" +
           datas.slug;
         const enc = abyssEncryptSoraPath(urlPath, src.size);
-        cands.push({ src, dom, mp4Url: "https://" + dom + "/sora/" + src.size + "/" + enc });
-        if (cands.length >= 2) break;
+        const mp4Url = "https://" + fallbackDom + "/sora/" + src.size + "/" + enc;
+
+        let localProxyHint;
+        if (isR2) {
+          const r2Base =
+            String(src.url).replace(/\/+$/, "") + "/" + String(src.path).replace(/^\/+/, "");
+          const r2File = String(src.path).split("/").pop() || "";
+          localProxyHint = {
+            enabled: true,
+            mode: "abyss-cdn",
+            abyssType: "r2",
+            totalSize: Number(src.size),
+            partSize: Number(src.partSize),
+            baseUrl: r2Base,
+            headDecryptKey: r2File,
+            contentType: "video/mp4",
+            headers: {
+              "User-Agent": USER_AGENT,
+              Referer: "https://abysscdn.com/",
+            },
+          };
+        } else {
+          localProxyHint = {
+            enabled: true,
+            mode: "abyss-cdn",
+            abyssType: "chunk",
+            totalSize: Number(src.size),
+            partSize: 2097152,
+            baseUrl: "https://" + dom,
+            abyssMd5Id: String(datas.md5_id),
+            abyssResId: Number(src.res_id),
+            contentType: "video/mp4",
+            headers: {
+              "User-Agent": USER_AGENT,
+              Referer: "https://abysscdn.com/",
+            },
+          };
+          if (fd) {
+            localProxyHint.firstDataUrl = fd.url;
+            localProxyHint.firstDataSize = Number(fd.partSize);
+          }
+        }
+
+        cands.push({ src, mp4Url, isR2, localProxyHint });
+        if (isR2 || cands.length >= 2) break;
       }
       if (cands.length === 0) continue;
 
@@ -1128,13 +1175,17 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
       for (let k = 0; k < cands.length; k++) {
         const src = cands[k].src;
         const mp4Url = cands[k].mp4Url;
+        const isR2 = cands[k].isR2;
+        const localProxyHint = cands[k].localProxyHint;
         const qual = String(src.label || "HD");
         const codecTag = String(src.codec || "h264").toUpperCase();
         const sizeStr = formatBytes(src.size);
         const mirrorTag = hasMulti ? " #" + (k + 1) : "";
+        const cdnBadge = isR2 ? " ⚡" : "";
         const titleLines = [
           metaInfo.displayTitle,
           "HX Server" +
+            (isR2 ? " ⚡ CDN" : "") +
             mirrorTag +
             " • MP4 " +
             codecTag +
@@ -1143,7 +1194,7 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
         ];
 
         streams.push({
-          name: "Nothing-P • STP\n" + qual + mirrorTag,
+          name: "Nothing-P • STP\n" + qual + cdnBadge + mirrorTag,
           title: titleLines.join("\n"),
           url: mp4Url,
           behaviorHints: {
@@ -1155,9 +1206,7 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
                 Referer: "https://abysscdn.com/",
               },
             },
-            localProxy: {
-              enabled: false,
-            },
+            localProxy: localProxyHint,
           },
         });
       }

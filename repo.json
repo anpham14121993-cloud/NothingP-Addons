@@ -15,7 +15,7 @@
     {
       "id": "community.sieutamphim.local",
       "name": "Nothing-P • Siêu Tầm Phim",
-      "version": "1.0.11",
+      "version": "1.0.12",
       "description": "Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (tự động định tuyến cổng chính thức, hỗ trợ 13 server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)",
       "types": ["movie", "series"],
       "entry": "addons/sieutamphim.js",
