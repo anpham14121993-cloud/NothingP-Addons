@@ -42,7 +42,7 @@ const SEARCH_EXTRA = [
 
 const manifest = {
   id: "community.sieutamphim.local",
-  version: "1.0.10",
+  version: "1.0.11",
   name: "Nothing-P • Siêu Tầm Phim",
   description:
     "Kho phim Lồng Tiếng & Thuyết Minh HD/Full HD từ Siêu Tầm Phim (tự động định tuyến cổng chính thức, hỗ trợ đa server NC/FS/HX/LV/KP/VS/VH/OK/VK/GJ/BG/GR/YT)",
@@ -1047,7 +1047,20 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
     if (!mp4 || !Array.isArray(mp4.sources)) return streams;
 
     const domains = Array.isArray(mp4.domains) ? mp4.domains : [];
-    // Group mirrors by resolution label; auto-select fastest node when >= 2 mirrors exist
+    const fristDatas = Array.isArray(mp4.fristDatas) ? mp4.fristDatas : [];
+    const hasFristData = (src) =>
+      fristDatas.some(
+        (f) =>
+          f &&
+          f.url &&
+          f.partSize &&
+          Number(f.size) === Number(src.size) &&
+          Number(f.res_id) === Number(src.res_id) &&
+          (!f.codec || String(f.codec).toLowerCase() === String(src.codec || "h264").toLowerCase())
+      );
+    const hasR2Source = (src) =>
+      Boolean(src && src.url && src.path && Number(src.partSize) > 0);
+    // Group mirrors by resolution label; prioritize official AbyssCDN order (R2 > fristDatas > smaller size)
     const groupsByLabel = {};
     const labelList = [];
     for (let i = 0; i < mp4.sources.length; i++) {
@@ -1078,6 +1091,13 @@ async function resolveAbyssStreams(providerUrl, session, metaInfo) {
       if (nonAv1.length > 0) list = nonAv1;
       const active = list.filter((x) => x.status);
       if (active.length > 0) list = active;
+
+      list = list.slice().sort((a, b) => {
+        const ra = hasR2Source(a) ? 2 : hasFristData(a) ? 1 : 0;
+        const rb = hasR2Source(b) ? 2 : hasFristData(b) ? 1 : 0;
+        if (rb !== ra) return rb - ra;
+        return Number(a.size || 0) - Number(b.size || 0);
+      });
 
       const seenSub = {};
       const cands = [];
