@@ -1,4 +1,144 @@
 
+/* --------------------------- audio metadata parser --------------------------- */
+
+function canonicalAudioLang(s) {
+  const x = String(s || "").toLowerCase();
+  if (x === "hindi") return "Hindi";
+  if (x === "english") return "English";
+  if (x === "tamil") return "Tamil";
+  if (x === "telugu") return "Telugu";
+  if (x === "kannada") return "Kannada";
+  if (x === "malayalam") return "Malayalam";
+  if (x === "punjabi") return "Punjabi";
+  if (x === "bengali") return "Bengali";
+  if (x === "marathi") return "Marathi";
+  if (x === "urdu") return "Urdu";
+  if (x === "japanese") return "Japanese";
+  if (x === "korean") return "Korean";
+  if (x === "chinese") return "Chinese";
+  if (x === "french") return "French";
+  if (x === "spanish") return "Spanish";
+  if (x === "vietnamese") return "Vietnamese";
+  return x.charAt(0).toUpperCase() + x.slice(1);
+}
+
+function audioCodecLabel(token) {
+  const t = String(token || "").toLowerCase().replace(/\s+/g, " ").trim();
+  if (/^dts[\s.\-]?hd[\s.\-]?ma$/.test(t)) return "DTS-HD MA";
+  if (/^dts[\s.\-]?hd$/.test(t)) return "DTS-HD";
+  if (/^dts[\s.:\-]?x$/.test(t)) return "DTS:X";
+  if (t === "dts") return "DTS";
+  if (t === "truehd") return "Dolby TrueHD";
+  if (t === "atmos") return "Atmos";
+  if (/^(eac3|e-ac-3|ddp\+?|dd\+|dolby digital plus)$/.test(t)) {
+    return "Dolby Digital Plus (EAC3)";
+  }
+  if (/^(ac3|a-c-3|dd|dolby digital)$/.test(t)) return "Dolby Digital (AC3)";
+  if (t === "aac") return "AAC";
+  if (t === "flac") return "FLAC";
+  if (/^(l?pcm)$/.test(t)) return "PCM";
+  if (t === "opus") return "Opus";
+  if (t === "mp3") return "MP3";
+  return t ? t.toUpperCase() : "";
+}
+
+function parseAudioCodecs(segment) {
+  const pattern =
+    "dts[\\s.\\-]?hd[\\s.\\-]?ma|dts[\\s.\\-]?hd|dts[\\s.:\\-]?x|dts|truehd|atmos|" +
+    "dolby\\s+digital\\s+plus|eac3|e-ac-3|ddp\\+?|dd\\+|dolby\\s+digital|ac3|a-c-3|" +
+    "dd(?=\\s?[257]\\.\\d)|aac|flac|lpcm|pcm|opus|mp3";
+  const re = new RegExp(
+    "(" + pattern + ")(?![a-z])(?:[\\s.\\-]*(7\\.1|5\\.1|2\\.0|6\\.1))?",
+    "gi"
+  );
+  const raw = [];
+  let m;
+  while ((m = re.exec(String(segment || "")))) {
+    const label = audioCodecLabel(m[1]);
+    if (!label) continue;
+    raw.push({ label: label, ch: m[2] || "" });
+    if (raw.length > 12) break;
+  }
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    const it = raw[i];
+    if (it.label === "Dolby TrueHD") {
+      let ch = it.ch;
+      let hasAtmos = false;
+      if (i + 1 < raw.length && raw[i + 1].label === "Atmos") {
+        hasAtmos = true;
+        if (!ch && raw[i + 1].ch) ch = raw[i + 1].ch;
+        i++;
+      }
+      const s =
+        (hasAtmos ? "Dolby TrueHD Atmos" : "Dolby TrueHD") + (ch ? " " + ch : "");
+      if (out.indexOf(s) < 0) out.push(s);
+      continue;
+    }
+    const s = it.label + (it.ch ? " " + it.ch : "");
+    if (out.indexOf(s) < 0) out.push(s);
+  }
+  return out;
+}
+
+function extractAudioInfo(input) {
+  const text = " " + String(input || "").replace(/\s+/g, " ") + " ";
+  const langRe =
+    /\b(hindi|english|tamil|telugu|kannada|malayalam|punjabi|bengali|marathi|urdu|japanese|korean|chinese|french|spanish|vietnamese)\b/gi;
+  const matches = [];
+  let m;
+  while ((m = langRe.exec(text)) && matches.length < 16) {
+    matches.push({
+      name: canonicalAudioLang(m[1]),
+      start: m.index,
+      end: m.index + m[0].length,
+    });
+  }
+  const tracks = [];
+  const seen = {};
+  for (let i = 0; i < matches.length && tracks.length < 4; i++) {
+    const cur = matches[i];
+    let segEnd =
+      i + 1 < matches.length
+        ? matches[i + 1].start
+        : Math.min(text.length, cur.end + 90);
+    if (segEnd - cur.end > 90) segEnd = cur.end + 90;
+    let seg = text.slice(cur.end, segEnd);
+    const cut = seg.search(/[+&|\]}\n]/);
+    if (cut >= 0) seg = seg.slice(0, cut);
+    const codecs = parseAudioCodecs(seg);
+    let label = "";
+    if (codecs.length > 0) {
+      label = cur.name + ": " + codecs.join(" / ");
+    } else {
+      const chM = seg.match(/\b(7\.1|5\.1|2\.0|6\.1)\b/);
+      if (chM) label = cur.name + " " + chM[1];
+    }
+    if (label && !seen[label]) {
+      seen[label] = 1;
+      tracks.push(label);
+    }
+  }
+  const globalCodecs = parseAudioCodecs(text);
+  if (tracks.length > 0) return tracks.join(" • ");
+  const langs = [];
+  for (let i = 0; i < matches.length; i++) {
+    if (langs.indexOf(matches[i].name) < 0) langs.push(matches[i].name);
+  }
+  const dual = /dual\s*audio/i.test(text);
+  const multi = /multi\s*audio/i.test(text);
+  if (langs.length > 0) {
+    return (
+      langs.join(" + ") +
+      (dual ? " (Dual Audio)" : multi ? " (Multi Audio)" : "")
+    );
+  }
+  if (globalCodecs.length > 0) return globalCodecs.join(" • ");
+  if (dual) return "Dual Audio";
+  if (multi) return "Multi Audio";
+  return "";
+}
+
 const K4 = (function () {
 /**
  * Nothing-P • 4KHDHub — Local Stremio Addon for Aio-Stream
@@ -862,6 +1002,10 @@ async function handleStream({ type, id, env, deadlineAt }) {
         if (sz) q.size = sz[1].replace(/\s+/g, " ").toUpperCase();
       }
 
+      const audioInfo = extractAudioInfo(
+        qText + " " + (s.sizeHint || "") + " " + (head.name || "")
+      );
+
       // Try up to 3 mirrors in priority order; emit the first alive mirror for this variant.
       for (let j = 0; j < ordered.length && j < 3; j++) {
         if (Date.now() > deadline) break;
@@ -892,6 +1036,7 @@ async function handleStream({ type, id, env, deadlineAt }) {
             (d.kind === "r2" ? " ⚡" : ""),
           title: titleLines.join("\n"),
           url: d.href,
+          audio: audioInfo,
           behaviorHints: {
             notWebReady: true,
             bingeGroup:
@@ -1957,6 +2102,17 @@ async function handleStream({ type, id, env, deadlineAt }) {
       if (q.res !== 2160 && q.res !== 1080) continue;
       if (chain.size && !q.size) q.size = chain.size;
 
+      const h1M = det.text.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+      const audioInfo = extractAudioInfo(
+        (h1M ? stripTags(h1M[1]) : "") +
+          " " +
+          metaContent(det.text, "description") +
+          " " +
+          (src.prepare && src.prepare.title ? src.prepare.title : "") +
+          " " +
+          (chain.fileTitle || "")
+      );
+
       const maxMirrors = 4;
       let emitted = 0;
       for (let j = 0; j < ordered.length && j < maxMirrors; j++) {
@@ -1984,6 +2140,7 @@ async function handleStream({ type, id, env, deadlineAt }) {
             (d.kind === "r2" ? " ⚡" : ""),
           title: titleLines.join("\n"),
           url: d.href,
+          audio: audioInfo,
           behaviorHints: {
             notWebReady: true,
             bingeGroup:
@@ -2017,10 +2174,10 @@ async function handleStream({ type, id, env, deadlineAt }) {
 
 const manifest = {
   id: "community.4khub.local",
-  version: "1.0.1",
+  version: "1.0.2",
   name: "Nothing-P • 4KHub",
   description:
-    "Phim 4K/1080p gộp 4KHDHub + HDHub4u: chỉ trả chất lượng 2160p/1080p, hiển thị nhãn + dòng kiểu Fiml4K, CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
+    "Phim 4K/1080p gộp 4KHDHub + HDHub4u: chỉ trả chất lượng 2160p/1080p, hiển thị nhãn + dòng kiểu Fiml4K kèm dòng âm thanh (AC3/EAC3/DTS/TrueHD/Atmos...), CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
   idPrefixes: ["4khub", "tmdb", "imdb", "tt"],
   resources: [
     "catalog",
@@ -2099,8 +2256,8 @@ function streamRank(st) {
 /* Fiml4K-style stream card:
  * name  = "Nothing-P • 4KHub\n[4K UHD • DV • HDR]"
  * title = "🎬 <Tên> • <Năm>" / "🎬 <Tên> • Mùa N - Tập M (SxxExx) • <Năm>"
- *         "📺 4K UHD (2160p) • DV • HDR" / "📺 1080p Full HD"
- *         "🎞️ REMUX • BluRay • HEVC" (hoặc "🌐 Âm thanh gốc")
+ *         "📺 4K UHD (2160p) • DV • HDR • REMUX • BluRay • HEVC" / "📺 1080p Full HD"
+ *         "🔊 Hindi: Dolby Digital Plus (EAC3) 5.1 • English: Dolby TrueHD Atmos 7.1"
  *         "💾 64.89 GB • ⚡ <Server> (CDN trực tiếp)"
  */
 function formatFimlStyleStream(st) {
@@ -2203,16 +2360,20 @@ function formatFimlStyleStream(st) {
     resBadge +
     (hdrBadge ? " • " + hdrBadge : "") +
     "]";
-  const videoLine = "📺 " + [resText, hdrBadge].filter(Boolean).join(" • ");
-  const formatLine =
-    fmtTags.length > 0 ? "🎞️ " + fmtTags.join(" • ") : "🌐 Âm thanh gốc";
+  const videoBits = [resText, hdrBadge];
+  for (let i = 0; i < fmtTags.length; i++) videoBits.push(fmtTags[i]);
+  const videoLine = "📺 " + videoBits.filter(Boolean).join(" • ");
+  const audioLine =
+    st.audio && String(st.audio).trim()
+      ? "🔊 " + String(st.audio).trim()
+      : "🌐 Âm thanh gốc";
   const extra = [];
   if (size) extra.push("💾 " + size);
   extra.push("⚡ " + (server || sourceName) + " (CDN trực tiếp)");
 
   return {
     name: name,
-    title: [lineTitle, videoLine, formatLine, extra.join(" • ")].join("\n"),
+    title: [lineTitle, videoLine, audioLine, extra.join(" • ")].join("\n"),
     url: st.url,
     behaviorHints: st.behaviorHints,
   };
