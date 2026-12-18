@@ -24,8 +24,8 @@
     {
       "id": "community.4khub.local",
       "name": "Nothing-P • 4KHub",
-      "version": "1.0.0",
-      "description": "Phim 4K/1080p gộp 4KHDHub + HDHub4u: trả về đủ mọi biến thể chất lượng (4K/2160p, 1080p, 720p...) từ HubCloud / GDFlix -> CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
+      "version": "1.0.1",
+      "description": "Phim 4K/1080p gộp 4KHDHub + HDHub4u: chỉ trả chất lượng 2160p/1080p, hiển thị nhãn + dòng kiểu Fiml4K, CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
       "types": ["movie", "series"],
       "entry": "addons/4khub.js",
       "icon": "https://4khdhub.lol/favicon.ico"

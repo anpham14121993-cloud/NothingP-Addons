@@ -178,7 +178,7 @@ function qualityInfo(text) {
   return {
     res: res,
     label: label,
-    tags: tags.slice(0, 3),
+    tags: tags.slice(0, 5),
     size: sm ? sm[1].replace(/\s+/g, " ").toUpperCase() : "",
   };
 }
@@ -831,6 +831,10 @@ async function handleStream({ type, id, env, deadlineAt }) {
       sources[i]._q = qualityInfo(sources[i].qualityText);
     }
     sources.sort((a, b) => b._rank - a._rank);
+    // Only 4K (2160p) and 1080p variants (skip 720p/480p/360p)
+    sources = sources.filter(
+      (s) => s._q && (s._q.res === 2160 || s._q.res === 1080)
+    );
 
     const streams = [];
     const seenUrl = {};
@@ -852,6 +856,7 @@ async function handleStream({ type, id, env, deadlineAt }) {
 
       const qText = s.qualityText + " " + (chain.fileTitle || "");
       const q = qualityInfo(qText);
+      if (q.res !== 2160 && q.res !== 1080) continue;
       if (s.sizeHint && !q.size) {
         const sz = String(s.sizeHint).match(/(\d+(?:\.\d+)?\s*(?:GB|MB|TB))/i);
         if (sz) q.size = sz[1].replace(/\s+/g, " ").toUpperCase();
@@ -1115,7 +1120,7 @@ function qualityInfo(text) {
   return {
     res: res,
     label: label,
-    tags: tags.slice(0, 3),
+    tags: tags.slice(0, 5),
     size: sm ? sm[1].replace(/(\d)([a-zA-Z]{2})$/, "$1 $2").replace(/\s+/g, " ").toUpperCase() : "",
   };
 }
@@ -1949,6 +1954,7 @@ async function handleStream({ type, id, env, deadlineAt }) {
       const q = qualityInfo(
         (chain.fileTitle || "") + " " + (src.titleText || "")
       );
+      if (q.res !== 2160 && q.res !== 1080) continue;
       if (chain.size && !q.size) q.size = chain.size;
 
       const maxMirrors = 4;
@@ -2011,10 +2017,10 @@ async function handleStream({ type, id, env, deadlineAt }) {
 
 const manifest = {
   id: "community.4khub.local",
-  version: "1.0.0",
+  version: "1.0.1",
   name: "Nothing-P • 4KHub",
   description:
-    "Phim 4K/1080p gộp 4KHDHub + HDHub4u: trả về đủ mọi biến thể chất lượng (4K/2160p, 1080p, 720p...) từ HubCloud / GDFlix -> CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
+    "Phim 4K/1080p gộp 4KHDHub + HDHub4u: chỉ trả chất lượng 2160p/1080p, hiển thị nhãn + dòng kiểu Fiml4K, CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
   idPrefixes: ["4khub", "tmdb", "imdb", "tt"],
   resources: [
     "catalog",
@@ -2066,13 +2072,165 @@ const manifest = {
   ],
 };
 
+function pad2Top(n) {
+  const s = String(n);
+  return s.length < 2 ? "0" + s : s;
+}
+
+function parseResFromText(text) {
+  const t = String(text || "");
+  if (/\b(2160p|4k)\b/i.test(t)) return 2160;
+  if (/\b1080p\b/i.test(t)) return 1080;
+  if (/\b720p\b/i.test(t)) return 720;
+  if (/\b480p\b/i.test(t)) return 480;
+  if (/\b360p\b/i.test(t)) return 360;
+  return 0;
+}
+
 function streamRank(st) {
-  const t = String((st && st.name) || "") + " " + String((st && st.title) || "");
-  const m = t.match(/(2160p|4k|1080p|720p|480p|360p)/i);
-  if (!m) return 0;
-  const x = m[1].toLowerCase();
-  if (x === "4k" || x === "2160p") return 2160;
-  return parseInt(x, 10) || 0;
+  const t = String((st && st.title) || "");
+  if (/\b2160p\b|4K UHD/i.test(t)) return 2160;
+  if (/\b1080p\b|1080p Full HD/i.test(t)) return 1080;
+  if (/\b720p\b/i.test(t)) return 720;
+  if (/\b480p\b/i.test(t)) return 480;
+  return 0;
+}
+
+/* Fiml4K-style stream card:
+ * name  = "Nothing-P • 4KHub\n[4K UHD • DV • HDR]"
+ * title = "🎬 <Tên> • <Năm>" / "🎬 <Tên> • Mùa N - Tập M (SxxExx) • <Năm>"
+ *         "📺 4K UHD (2160p) • DV • HDR" / "📺 1080p Full HD"
+ *         "🎞️ REMUX • BluRay • HEVC" (hoặc "🌐 Âm thanh gốc")
+ *         "💾 64.89 GB • ⚡ <Server> (CDN trực tiếp)"
+ */
+function formatFimlStyleStream(st) {
+  if (!st || !st.url) return null;
+  const rawTitle = String(st.title || "");
+  const lines = rawTitle.split("\n");
+  const line0 = (lines[0] || "").trim();
+  const line1 = (lines[1] || "").trim();
+  const parts = line1.split(" • ").map((x) => x.trim()).filter(Boolean);
+  if (parts.length === 0) return null;
+
+  let res = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const r = parseResFromText(parts[i]);
+    if (r === 2160 || r === 1080) {
+      res = r;
+      break;
+    }
+  }
+  if (!res) res = parseResFromText(rawTitle);
+  if (res !== 2160 && res !== 1080) return null;
+
+  const sourceName = parts[0] || "4KHub";
+  const server = parts.length > 1 ? parts[1] : sourceName;
+  const qParts = parts.slice(2);
+  let size = "";
+  const fmtTags = [];
+  let hasDV = false;
+  let hasHDR = false;
+  for (let i = 0; i < qParts.length; i++) {
+    const p = qParts[i];
+    if (/^\d+(?:[.,]\d+)?\s*(?:GB|MB|TB)$/i.test(p)) {
+      size = p.toUpperCase().replace(/\s+/g, " ");
+      continue;
+    }
+    if (/^(\d{3,4}p|4k)$/i.test(p)) continue;
+    if (/^(dv|dovi|dolby\s*vision)$/i.test(p)) {
+      hasDV = true;
+      continue;
+    }
+    if (/^(hdr|hdr10|hdr10\+)$/i.test(p)) {
+      hasHDR = true;
+      continue;
+    }
+    if (
+      fmtTags.indexOf(p) < 0 &&
+      /^(REMUX|WEB-?DL|BluRay|Blu-Ray|HDTC|HDCAM|CAMRip|HEVC|H\.?265|x265|H264|H\.?264|x264)$/i.test(p)
+    ) {
+      fmtTags.push(p);
+    }
+  }
+  if (/\b(dv|dovi|dolby\s*vision)\b/i.test(rawTitle)) hasDV = true;
+  if (/\b(hdr|hdr10|hdr10\+)\b/i.test(rawTitle)) hasHDR = true;
+
+  let hdrBadge = "";
+  if (hasDV && hasHDR) hdrBadge = "DV • HDR";
+  else if (hasDV) hdrBadge = "Dolby Vision";
+  else if (hasHDR) hdrBadge = "HDR";
+
+  let titleName = line0;
+  let year = "";
+  let seasonN = null;
+  let episodeN = null;
+  const epM = titleName.match(/•\s*S(\d{1,2})E(\d{1,3})\s*$/);
+  if (epM) {
+    seasonN = parseInt(epM[1], 10) || 0;
+    episodeN = parseInt(epM[2], 10) || 0;
+    titleName = titleName.slice(0, titleName.length - epM[0].length).trim();
+  }
+  const ym = titleName.match(/\s*\((\d{4})\)\s*$/);
+  if (ym) {
+    year = ym[1];
+    titleName = titleName.slice(0, titleName.length - ym[0].length).trim();
+  }
+  if (!titleName) titleName = "Phim";
+
+  let lineTitle;
+  if (seasonN != null && episodeN != null) {
+    lineTitle =
+      "🎬 " +
+      titleName +
+      " • Mùa " +
+      seasonN +
+      " - Tập " +
+      episodeN +
+      " (S" +
+      pad2Top(seasonN) +
+      "E" +
+      pad2Top(episodeN) +
+      ")" +
+      (year ? " • " + year : "");
+  } else {
+    lineTitle = "🎬 " + titleName + (year ? " • " + year : "");
+  }
+
+  const resBadge = res === 2160 ? "4K UHD" : "1080p FHD";
+  const resText = res === 2160 ? "4K UHD (2160p)" : "1080p Full HD";
+  const name =
+    "Nothing-P • 4KHub\n[" +
+    resBadge +
+    (hdrBadge ? " • " + hdrBadge : "") +
+    "]";
+  const videoLine = "📺 " + [resText, hdrBadge].filter(Boolean).join(" • ");
+  const formatLine =
+    fmtTags.length > 0 ? "🎞️ " + fmtTags.join(" • ") : "🌐 Âm thanh gốc";
+  const extra = [];
+  if (size) extra.push("💾 " + size);
+  extra.push("⚡ " + (server || sourceName) + " (CDN trực tiếp)");
+
+  return {
+    name: name,
+    title: [lineTitle, videoLine, formatLine, extra.join(" • ")].join("\n"),
+    url: st.url,
+    behaviorHints: st.behaviorHints,
+  };
+}
+
+function finalizeStreams(list) {
+  const out = [];
+  const seen = {};
+  for (let i = 0; i < (list || []).length; i++) {
+    const st = list[i];
+    if (!st || !st.url || seen[st.url]) continue;
+    const fmt = formatFimlStyleStream(st);
+    if (!fmt) continue;
+    seen[st.url] = 1;
+    out.push(fmt);
+  }
+  out.sort((a, b) => streamRank(b) - streamRank(a));
+  return out;
 }
 
 async function handleCatalog(req) {
@@ -2118,37 +2276,41 @@ async function handleStream(req) {
 
     // Internal ids: 4khub:4kh:<slug>[:s:e]  |  4khub:hdh:movie|series:<slug>[:s:e]
     if (id.indexOf("4khub:4kh:") === 0) {
-      return await K4.handleStream({
+      const kRes = await K4.handleStream({
         type: type,
         id: "4khdhub:" + id.slice(10),
         env: env,
         deadlineAt: overallDeadline,
       });
+      return { streams: finalizeStreams((kRes && kRes.streams) || []) };
     }
     if (id.indexOf("4khub:hdh:") === 0) {
-      return await H4.handleStream({
+      const hRes = await H4.handleStream({
         type: type,
         id: "hdhub4u:" + id.slice(10),
         env: env,
         deadlineAt: overallDeadline,
       });
+      return { streams: finalizeStreams((hRes && hRes.streams) || []) };
     }
     // Legacy ids from the two pre-merge addons
     if (id.indexOf("4khdhub:") === 0) {
-      return await K4.handleStream({
+      const lkRes = await K4.handleStream({
         type: type,
         id: id,
         env: env,
         deadlineAt: overallDeadline,
       });
+      return { streams: finalizeStreams((lkRes && lkRes.streams) || []) };
     }
     if (id.indexOf("hdhub4u:") === 0) {
-      return await H4.handleStream({
+      const lhRes = await H4.handleStream({
         type: type,
         id: id,
         env: env,
         deadlineAt: overallDeadline,
       });
+      return { streams: finalizeStreams((lhRes && lhRes.streams) || []) };
     }
 
     // External id (tmdb:/imdb:/tt...) -> resolve once, query both providers.
@@ -2211,8 +2373,7 @@ async function handleStream(req) {
       } catch (_) {}
     }
 
-    collected.sort((a, b) => streamRank(b) - streamRank(a));
-    return { streams: collected };
+    return { streams: finalizeStreams(collected) };
   } catch (_) {
     return { streams: [] };
   }
