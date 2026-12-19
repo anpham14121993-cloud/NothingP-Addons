@@ -2174,13 +2174,12 @@ async function handleStream({ type, id, env, deadlineAt }) {
 
 const manifest = {
   id: "community.4khub.local",
-  version: "1.0.2",
+  version: "1.0.3",
   name: "Nothing-P • 4KHub",
   description:
-    "Phim 4K/1080p gộp 4KHDHub + HDHub4u: chỉ trả chất lượng 2160p/1080p, hiển thị nhãn + dòng kiểu Fiml4K kèm dòng âm thanh (AC3/EAC3/DTS/TrueHD/Atmos...), CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
+    "Phim 4K/1080p gộp 4KHDHub + HDHub4u: chỉ trả chất lượng 2160p/1080p, hiển thị nhãn + dòng kiểu Fiml4K kèm dòng âm thanh (AC3/EAC3/DTS/TrueHD/Atmos...), không có catalog (chỉ meta + stream), CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
   idPrefixes: ["4khub", "tmdb", "imdb", "tt"],
   resources: [
-    "catalog",
     { name: "meta", types: ["movie", "series"], idPrefixes: ["4khub"] },
     {
       name: "stream",
@@ -2189,44 +2188,6 @@ const manifest = {
     },
   ],
   types: ["movie", "series"],
-  catalogs: [
-    {
-      type: "movie",
-      id: "4khub_4kh_movies",
-      name: "4KHDHub • Phim Lẻ 4K/1080p",
-      extra: [
-        { name: "search", isRequired: false },
-        { name: "skip", isRequired: false },
-      ],
-    },
-    {
-      type: "series",
-      id: "4khub_4kh_series",
-      name: "4KHDHub • Phim Bộ 4K/1080p",
-      extra: [
-        { name: "search", isRequired: false },
-        { name: "skip", isRequired: false },
-      ],
-    },
-    {
-      type: "movie",
-      id: "4khub_hdh_movies",
-      name: "HDHub4u • Phim Lẻ",
-      extra: [
-        { name: "search", isRequired: false },
-        { name: "skip", isRequired: false },
-      ],
-    },
-    {
-      type: "series",
-      id: "4khub_hdh_series",
-      name: "HDHub4u • Phim Bộ",
-      extra: [
-        { name: "search", isRequired: false },
-        { name: "skip", isRequired: false },
-      ],
-    },
-  ],
 };
 
 function pad2Top(n) {
@@ -2394,13 +2355,6 @@ function finalizeStreams(list) {
   return out;
 }
 
-async function handleCatalog(req) {
-  req = req || {};
-  const cid = String(req.catalogId || req.id || "");
-  if (cid.indexOf("_hdh_") >= 0) return H4.handleCatalog(req);
-  return K4.handleCatalog(req);
-}
-
 async function handleMeta(req) {
   try {
     req = req || {};
@@ -2542,7 +2496,6 @@ async function handleStream(req) {
 
 module.exports = {
   manifest,
-  handleCatalog,
   handleMeta,
   handleStream,
 };
