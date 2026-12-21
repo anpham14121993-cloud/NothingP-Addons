@@ -159,7 +159,8 @@ const SITE = "https://4khdhub.lol";
 const PAGE_SIZE = 24;
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const TMDB_BASE = "https://api.themoviedb.org/3";
+const TMDB_BASE = "https://api.tmdb.org/3";
+const TMDB_BASE_FALLBACK = "https://api.themoviedb.org/3";
 
 const manifest = {
   id: "community.4khdhub.local",
@@ -729,18 +730,23 @@ async function tmdbGet(path, env) {
   if (env && env.tmdbFallbackKey && env.tmdbFallbackKey !== keys[0]) {
     keys.push(env.tmdbFallbackKey);
   }
+  const bases = [TMDB_BASE, TMDB_BASE_FALLBACK];
   for (let i = 0; i < keys.length; i++) {
-    const url =
-      TMDB_BASE +
-      path +
-      (path.indexOf("?") >= 0 ? "&" : "?") +
-      "api_key=" +
-      encodeURIComponent(keys[i]);
-    const r = await fetchText(url, { accept: "application/json" });
-    if (r.ok && r.text) {
+    for (let b = 0; b < bases.length; b++) {
+      const url =
+        bases[b] +
+        path +
+        (path.indexOf("?") >= 0 ? "&" : "?") +
+        "api_key=" +
+        encodeURIComponent(keys[i]);
       try {
-        const j = JSON.parse(r.text);
-        if (j) return j;
+        const r = await fetchText(url, { accept: "application/json" });
+        if (r.ok && r.text) {
+          try {
+            const j = JSON.parse(r.text);
+            if (j) return j;
+          } catch (_) {}
+        }
       } catch (_) {}
     }
   }
@@ -1038,6 +1044,7 @@ async function handleStream({ type, id, env, deadlineAt }) {
     const emittedSource = {};
     const candidates = [];
     const hasQ = { 2160: false, 1080: false };
+    const cover = { 2160: false, 1080: false };
     const epTag = isSeries ? " • S" + pad2(season) + "E" + pad2(episode) : "";
     const deadline = deadlineAt || startedAt + 19000;
 
@@ -1068,27 +1075,44 @@ async function handleStream({ type, id, env, deadlineAt }) {
         },
       });
       seenUrl[d.href] = 1;
-      if (q.res === 2160) hasQ[2160] = true;
-      if (q.res === 1080) hasQ[1080] = true;
+      if (q.res === 2160) {
+        hasQ[2160] = true;
+        cover[2160] = true;
+      }
+      if (q.res === 1080) {
+        hasQ[1080] = true;
+        cover[1080] = true;
+      }
       return true;
     };
 
-    // Resolve 1080p chains before 4K so that if chain resolution runs long, the
-    // lighter 1080p entries (more likely to have a live mirror) are already queued.
-    const chainOrder = sources.slice().sort((a, b) => {
-      const a1080 = a._q && a._q.res === 1080 ? 0 : 1;
-      const b1080 = b._q && b._q.res === 1080 ? 0 : 1;
-      if (a1080 !== b1080) return a1080 - b1080;
-      return (b._rank || 0) - (a._rank || 0);
-    });
+    // Interleave 4K and 1080p chains (highest rank first within each quality) so
+    // both qualities show up early and chain resolution can stop as soon as they do.
+    const s4k = sources
+      .filter((s) => s._q && s._q.res === 2160)
+      .sort((a, b) => (b._rank || 0) - (a._rank || 0));
+    const s1080 = sources
+      .filter((s) => s._q && s._q.res === 1080)
+      .sort((a, b) => (b._rank || 0) - (a._rank || 0));
+    const chainOrder = [];
+    const maxLen = Math.max(s4k.length, s1080.length);
+    for (let i = 0; i < maxLen; i++) {
+      if (s4k[i]) chainOrder.push(s4k[i]);
+      if (s1080[i]) chainOrder.push(s1080[i]);
+    }
 
     // Phase 1: resolve chains sequentially (QuickJS fetch is synchronous). R2 signed
     // URLs are trusted (freshly minted + verified 206 + magic 1a45dfa3) and emitted
     // immediately; other mirrors are queued so slow quota-dead workers do not block
     // PixelDrain/CloudPaglu mirrors that appear later in the list.
     const chainDeadline = Math.min(deadline - 5500, Date.now() + 7000);
-    for (let i = 0; i < chainOrder.length; i++) {
-      if (streams.length >= 6) break;
+    const maxChains = 8;
+    for (let i = 0; i < chainOrder.length && i < maxChains; i++) {
+      if (streams.length >= 6 || candidates.length >= 6) break;
+      // Stop once both qualities are verified as direct streams, or once we have
+      // enough queued mirrors for both qualities to probe.
+      if (hasQ[2160] && hasQ[1080]) break;
+      if (cover[2160] && cover[1080] && candidates.length >= 5) break;
       if (Date.now() > deadline - 3500) break;
       if (Date.now() > chainDeadline && (streams.length > 0 || candidates.length > 0)) break;
       const s = chainOrder[i];
@@ -1124,6 +1148,8 @@ async function handleStream({ type, id, env, deadlineAt }) {
         seenCandidate[d.href] = 1;
         candidates.push({ d: d, sourceIndex: s.gmUrl, q: q, audioInfo: audioInfo });
       }
+      if (q.res === 2160) cover[2160] = true;
+      if (q.res === 1080) cover[1080] = true;
     }
 
     // Phase 2: verify queued mirrors. Non-worker mirrors first (PixelDrain/CloudPaglu),
@@ -1142,15 +1168,25 @@ async function handleStream({ type, id, env, deadlineAt }) {
     });
     const probeDeadline = deadline - 2000;
     let failedAfterHit = 0;
+    let workerFails = 0;
+    let workerProbes = 0;
+    const maxWorkerProbes = 4;
     for (let ci = 0; ci < candidates.length; ci++) {
       if (Date.now() > probeDeadline) break;
       if (streams.length >= 4 && hasQ[2160] && hasQ[1080]) break;
       if (streams.length >= 5) break;
       if (streams.length >= 2 && hasQ[2160] && hasQ[1080]) break;
       if (streams.length > 0 && failedAfterHit >= (streams.length >= 2 ? 1 : 2)) break;
+      if (streams.length === 0 && workerFails >= 3) break;
       const c = candidates[ci];
       if (emittedSource[c.sourceIndex]) continue;
       if (seenUrl[c.d.href]) continue;
+      const isWorker = c.d.kind === "workers";
+      if (isWorker) {
+        // Worker mirrors share quota; probing more than a few dead ones just burns time.
+        if (workerProbes >= maxWorkerProbes) continue;
+        workerProbes++;
+      }
       let media = null;
       try {
         media = await probeDirect(c.d.href, c.d.kind);
@@ -1158,12 +1194,14 @@ async function handleStream({ type, id, env, deadlineAt }) {
         media = null;
       }
       if (!media) {
+        if (isWorker) workerFails++;
         if (streams.length > 0) failedAfterHit++;
         continue;
       }
       if (emit(c.d, c.q, c.audioInfo)) {
         emittedSource[c.sourceIndex] = 1;
         failedAfterHit = 0;
+        workerFails = 0;
       }
     }
     return { streams: streams.slice(0, 12) };
@@ -1202,7 +1240,8 @@ const SITE = "https://hdhub4u.motorcycles";
 const PAGE_SIZE = 24;
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const TMDB_BASE = "https://api.themoviedb.org/3";
+const TMDB_BASE = "https://api.tmdb.org/3";
+const TMDB_BASE_FALLBACK = "https://api.themoviedb.org/3";
 
 const manifest = {
   id: "community.hdhub4u.local",
@@ -1920,18 +1959,23 @@ async function tmdbGet(path, env) {
   if (env && env.tmdbFallbackKey && env.tmdbFallbackKey !== keys[0]) {
     keys.push(env.tmdbFallbackKey);
   }
+  const bases = [TMDB_BASE, TMDB_BASE_FALLBACK];
   for (let i = 0; i < keys.length; i++) {
-    const url =
-      TMDB_BASE +
-      path +
-      (path.indexOf("?") >= 0 ? "&" : "?") +
-      "api_key=" +
-      encodeURIComponent(keys[i]);
-    const r = await fetchText(url, { accept: "application/json" });
-    if (r.ok && r.text) {
+    for (let b = 0; b < bases.length; b++) {
+      const url =
+        bases[b] +
+        path +
+        (path.indexOf("?") >= 0 ? "&" : "?") +
+        "api_key=" +
+        encodeURIComponent(keys[i]);
       try {
-        const j = JSON.parse(r.text);
-        if (j) return j;
+        const r = await fetchText(url, { accept: "application/json" });
+        if (r.ok && r.text) {
+          try {
+            const j = JSON.parse(r.text);
+            if (j) return j;
+          } catch (_) {}
+        }
       } catch (_) {}
     }
   }
@@ -2293,7 +2337,7 @@ async function handleStream({ type, id, env, deadlineAt }) {
     const seenUrl = {};
     const epTag = isSeries ? " • S" + pad2(season) + "E" + pad2(episode) : "";
     const deadline = deadlineAt || startedAt + 19000;
-    const maxSources = Math.min(sources.length, 6);
+    const maxSources = Math.min(sources.length, 4);
     const h1M = det.text.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
     const h1Text = h1M ? stripTags(h1M[1]) : "";
 
@@ -2354,7 +2398,7 @@ async function handleStream({ type, id, env, deadlineAt }) {
 
       // Emit the first alive mirror for this variant (R2 needs no probe); keep going
       // through other sources so both 4K and 1080p variants are returned.
-      for (let j = 0; j < ordered.length && j < 4; j++) {
+      for (let j = 0; j < ordered.length && j < 2; j++) {
         if (Date.now() > deadline) break;
         const d = ordered[j];
         if (seenUrl[d.href]) continue;
@@ -2421,7 +2465,7 @@ async function handleStream({ type, id, env, deadlineAt }) {
 
 const manifest = {
   id: "community.4khub.local",
-  version: "1.0.5",
+  version: "1.0.6",
   name: "Nothing-P • 4KHub",
   description:
     "Phim 4K/1080p gộp 4KHDHub + HDHub4u: chỉ trả chất lượng 2160p/1080p, hiển thị nhãn + dòng kiểu Fiml4K kèm dòng âm thanh (AC3/EAC3/DTS/TrueHD/Atmos...), không có catalog (chỉ meta + stream), chuẩn hoá URL + probe HEAD/nhỏ để loại mirror chết, ưu tiên 1080p/PixelDrain/R2 và giới hạn thời gian để luôn trả luồng trong timeout, CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
@@ -2587,18 +2631,49 @@ function formatFimlStyleStream(st) {
   };
 }
 
+function streamServerTier(st) {
+  const t = String((st && st.title) || "");
+  if (/R2 CDN/i.test(t)) return 1;
+  if (/PixelDrain/i.test(t)) return 2;
+  if (/CloudPaglu|Quick CDN/i.test(t)) return 3;
+  if (/GDFlix/i.test(t)) return 4;
+  if (/Worker/i.test(t)) return 5;
+  return 6;
+}
+
+function streamSizeMb(st) {
+  const m = String((st && st.title) || "").match(/(\d+(?:[.,]\d+)?)\s*(TB|GB|MB)/i);
+  if (!m) return 1e12;
+  const v = parseFloat(m[1].replace(",", "."));
+  const u = m[2].toUpperCase();
+  return u === "TB" ? v * 1048576 : u === "GB" ? v * 1024 : v;
+}
+
 function finalizeStreams(list) {
   const out = [];
   const seen = {};
+  const ordered = [];
   for (let i = 0; i < (list || []).length; i++) {
     const st = list[i];
     if (!st || !st.url || seen[st.url]) continue;
-    const fmt = formatFimlStyleStream(st);
-    if (!fmt) continue;
     seen[st.url] = 1;
+    ordered.push(st);
+  }
+  // Highest resolution first; within the same resolution prefer the fastest CDN
+  // (R2 > PixelDrain > CloudPaglu > GDFlix > Worker) and the smaller file so the
+  // player starts sooner.
+  ordered.sort((a, b) => {
+    const rr = streamRank(b) - streamRank(a);
+    if (rr !== 0) return rr;
+    const st = streamServerTier(a) - streamServerTier(b);
+    if (st !== 0) return st;
+    return streamSizeMb(a) - streamSizeMb(b);
+  });
+  for (let i = 0; i < ordered.length; i++) {
+    const fmt = formatFimlStyleStream(ordered[i]);
+    if (!fmt) continue;
     out.push(fmt);
   }
-  out.sort((a, b) => streamRank(b) - streamRank(a));
   return out;
 }
 
@@ -2685,33 +2760,13 @@ async function handleStream(req) {
     const collected = [];
     const seen = {};
 
-    // HDHub4u first (short chain), hard-capped so 4KHDHub keeps most of the budget.
-    try {
-      const hCard = await H4.searchCardForTarget(titles, year, isSeries, season);
-      if (hCard) {
-        const hId =
-          "hdhub4u:" +
-          (isSeries ? "series" : "movie") +
-          ":" +
-          hCard.slug +
-          (isSeries ? ":" + season + ":" + episode : "");
-        const hRes = await H4.handleStream({
-          type: type,
-          id: hId,
-          env: env,
-          deadlineAt: Math.min(Date.now() + 4200, overallDeadline - 8500),
-        });
-        const hs = (hRes && hRes.streams) || [];
-        for (let i = 0; i < hs.length; i++) {
-          if (!hs[i] || !hs[i].url || seen[hs[i].url]) continue;
-          seen[hs[i].url] = 1;
-          collected.push(hs[i]);
-        }
-      }
-    } catch (_) {}
-
-    // 4KHDHub: all quality variants (4K/2160p, 1080p, 720p...)
-    if (Date.now() < overallDeadline - 1500) {
+    // 4KHDHub first: its chains resolve to R2/PixelDrain (fastest to start) and
+    // usually cover both 4K and 1080p in one pass. Hard-cap it so the total stays
+    // well under the host timeout.
+    let got2160 = false;
+    let got1080 = false;
+    const kDeadline = Math.min(overallDeadline - 2000, startedAt + 12500);
+    if (Date.now() < kDeadline) {
       try {
         const kCard = await K4.searchCardForTarget(titles, year, isSeries);
         if (kCard) {
@@ -2723,13 +2778,46 @@ async function handleStream(req) {
             type: type,
             id: kId,
             env: env,
-            deadlineAt: overallDeadline,
+            deadlineAt: kDeadline,
           });
           const ks = (kRes && kRes.streams) || [];
           for (let i = 0; i < ks.length; i++) {
             if (!ks[i] || !ks[i].url || seen[ks[i].url]) continue;
             seen[ks[i].url] = 1;
             collected.push(ks[i]);
+            const rk = streamRank(ks[i]);
+            if (rk === 2160) got2160 = true;
+            if (rk === 1080) got1080 = true;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // HDHub4u is only a fallback/top-up: skip it when 4KHDHub already returned both
+    // qualities (saves 2-4s of worker probes).
+    const needH4 =
+      collected.length === 0 || !got2160 || !got1080 || collected.length < 2;
+    if (needH4 && Date.now() < overallDeadline - 2500) {
+      try {
+        const hCard = await H4.searchCardForTarget(titles, year, isSeries, season);
+        if (hCard) {
+          const hId =
+            "hdhub4u:" +
+            (isSeries ? "series" : "movie") +
+            ":" +
+            hCard.slug +
+            (isSeries ? ":" + season + ":" + episode : "");
+          const hRes = await H4.handleStream({
+            type: type,
+            id: hId,
+            env: env,
+            deadlineAt: Math.min(Date.now() + 3200, overallDeadline - 1200),
+          });
+          const hs = (hRes && hRes.streams) || [];
+          for (let i = 0; i < hs.length; i++) {
+            if (!hs[i] || !hs[i].url || seen[hs[i].url]) continue;
+            seen[hs[i].url] = 1;
+            collected.push(hs[i]);
           }
         }
       } catch (_) {}
