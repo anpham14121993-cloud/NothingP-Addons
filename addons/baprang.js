@@ -8,8 +8,11 @@
  *  - Detail page metadata from JSON-LD + HTML (episodes, status, audio label)
  *  - Watch page payload decrypted with pure-JS PBKDF2-HMAC-SHA512 + AES-256-CBC
  *    (CryptoJSAesDecrypt, zero external deps, QuickJS ES2020 compliant)
- *  - vpm.php query with Referer -> base64 hash -> direct HLS .m3u8
- *  - Emits localProxy hls-rewrite + autoUnwrapTs hints (disguised TS segments)
+ *  - vpm.php exposes multiple backend sources: Motchill HLS, Rophim HLS,
+ *    AbyssCDN MP4 (AES-256-CTR + MD5 /sora/ path), LoadVid HLS (POST resolve-token)
+ *  - Emits one stream card per resolved source; HLS via localProxy hls-rewrite +
+ *    autoUnwrapTs, Abyss MP4 via localProxy http-headers (Referer), LoadVid via
+ *    data:application/vnd.apple.mpegurl manifest
  *  - Supports native baprang:<slug> IDs and cross-addon tmdb: / imdb: / tt IDs
  */
 
@@ -91,10 +94,10 @@ for (let gj = 0; gj < GENRE_CATALOGS.length; gj++) {
 
 const manifest = {
   id: "community.baprang.local",
-  version: "1.1.0",
+  version: "1.2.0",
   name: "Nothing-P • Baprang",
   description:
-    "Phim Vietsub, Lồng Tiếng, Thuyết Minh từ Baprang (tự lấy domain động từ phimlongtieng.app, giải mã CryptoJS bằng PBKDF2-SHA512 + AES-256-CBC, phát HLS trực tiếp qua Local Proxy)",
+    "Phim Vietsub, Lồng Tiếng, Thuyết Minh từ Baprang (tự lấy domain động từ phimlongtieng.app; nhiều nguồn: Motchill HLS, Rophim HLS, Abyss MP4, LoadVid HLS; giải mã CryptoJS PBKDF2-SHA512 + AES-256-CBC, Abyss AES-256-CTR + MD5)",
   idPrefixes: ["baprang", "tmdb", "imdb", "tt"],
   resources: [
     "catalog",
@@ -607,6 +610,186 @@ function cryptoJsAesDecrypt(passphrase, encryptedJsonString) {
 }
 
 // ============================================================
+// Pure-JS MD5 / AES-256-CTR / Latin-1 (AbyssCDN + LoadVid)
+// ============================================================
+
+function md5BytesHex(bytes) {
+  const len = bytes.length;
+  const words = [];
+  for (let i = 0; i < len; i++) {
+    words[i >> 2] = (words[i >> 2] || 0) | ((bytes[i] & 0xff) << ((i % 4) * 8));
+  }
+  const bitLen = len * 8;
+  words[bitLen >> 5] = (words[bitLen >> 5] || 0) | (0x80 << (bitLen % 32));
+  const totalWords = (((len + 8) >> 6) + 1) * 16;
+  while (words.length < totalWords) words.push(0);
+  words[totalWords - 2] = bitLen >>> 0;
+  words[totalWords - 1] = Math.floor(bitLen / 0x100000000);
+
+  let a0 = 0x67452301 | 0;
+  let b0 = 0xefcdab89 | 0;
+  let c0 = 0x98badcfe | 0;
+  let d0 = 0x10325476 | 0;
+
+  const S = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+  const K = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+  ];
+
+  for (let off = 0; off < totalWords; off += 16) {
+    let a = a0, b = b0, c = c0, d = d0;
+    for (let i = 0; i < 64; i++) {
+      let f, g;
+      if (i < 16) {
+        f = (b & c) | (~b & d);
+        g = i;
+      } else if (i < 32) {
+        f = (d & b) | (~d & c);
+        g = (5 * i + 1) & 15;
+      } else if (i < 48) {
+        f = b ^ c ^ d;
+        g = (3 * i + 5) & 15;
+      } else {
+        f = c ^ (b | ~d);
+        g = (7 * i) & 15;
+      }
+      const temp = d;
+      d = c;
+      c = b;
+      const sum = (a + f + K[i] + (words[off + g] | 0)) | 0;
+      const rot = (sum << S[i]) | (sum >>> (32 - S[i]));
+      b = (b + rot) | 0;
+      a = temp;
+    }
+    a0 = (a0 + a) | 0;
+    b0 = (b0 + b) | 0;
+    c0 = (c0 + c) | 0;
+    d0 = (d0 + d) | 0;
+  }
+
+  function toLeHex(v) {
+    let h = "";
+    for (let i = 0; i < 4; i++) {
+      h += ((v >>> (i * 8)) & 0xff).toString(16).padStart(2, "0");
+    }
+    return h;
+  }
+  return toLeHex(a0) + toLeHex(b0) + toLeHex(c0) + toLeHex(d0);
+}
+
+function md5Utf8Hex(str) {
+  return md5BytesHex(utf8ToBytes(String(str || "")));
+}
+
+// Replicates npm `md5` Number quirk: digits become bytes 0..9, not ASCII 48..57
+function md5AbyssNumberHex(sizeNum) {
+  const s = String(sizeNum);
+  const bytes = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) {
+    bytes[i] = Number(s.charAt(i)) & 0xff;
+  }
+  return md5BytesHex(bytes);
+}
+
+function bytesToLatin1(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += String.fromCharCode(bytes[i] & 0xff);
+  }
+  return out;
+}
+
+function latin1ToBytes(str) {
+  const s = String(str || "");
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) {
+    out[i] = s.charCodeAt(i) & 0xff;
+  }
+  return out;
+}
+
+function safeBtoa(latin1) {
+  return btoa(String(latin1 || ""));
+}
+
+function aes256EncryptBlock(input16, rk) {
+  const s = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) s[i] = input16[i] ^ rk[i];
+  const xtime = function (x) {
+    return ((x << 1) ^ (x & 0x80 ? 0x1b : 0)) & 0xff;
+  };
+  for (let round = 1; round <= 14; round++) {
+    for (let i = 0; i < 16; i++) s[i] = AES_SBOX[s[i]];
+    let t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+    t = s[2]; s[2] = s[10]; s[10] = t;
+    t = s[6]; s[6] = s[14]; s[14] = t;
+    t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+    if (round < 14) {
+      for (let c = 0; c < 4; c++) {
+        const i = c * 4;
+        const a0 = s[i], a1 = s[i + 1], a2 = s[i + 2], a3 = s[i + 3];
+        const xr = a0 ^ a1 ^ a2 ^ a3;
+        s[i] ^= xr ^ xtime(a0 ^ a1);
+        s[i + 1] ^= xr ^ xtime(a1 ^ a2);
+        s[i + 2] ^= xr ^ xtime(a2 ^ a3);
+        s[i + 3] ^= xr ^ xtime(a3 ^ a0);
+      }
+    }
+    const off = round * 16;
+    for (let i = 0; i < 16; i++) s[i] ^= rk[off + i];
+  }
+  return s;
+}
+
+function aes256CtrXor(dataBytes, key32, iv16) {
+  const rk = aes256ExpandKey(key32);
+  const counter = new Uint8Array(16);
+  counter.set(iv16.subarray(0, 16));
+  const out = new Uint8Array(dataBytes.length);
+  for (let off = 0; off < dataBytes.length; off += 16) {
+    const ks = aes256EncryptBlock(counter, rk);
+    const chunkLen = Math.min(16, dataBytes.length - off);
+    for (let i = 0; i < chunkLen; i++) {
+      out[off + i] = dataBytes[off + i] ^ ks[i];
+    }
+    for (let i = 15; i >= 0; i--) {
+      counter[i] = (counter[i] + 1) & 0xff;
+      if (counter[i] !== 0) break;
+    }
+  }
+  return out;
+}
+
+function abyssDecryptMedia(latin1Cipher, passStr) {
+  const keyBytes = utf8ToBytes(md5Utf8Hex(passStr));
+  const plainBytes = aes256CtrXor(
+    latin1ToBytes(latin1Cipher),
+    keyBytes,
+    keyBytes.subarray(0, 16)
+  );
+  return bytesToUtf8(plainBytes);
+}
+
+function abyssEncryptSoraPath(pathStr, sizeNum) {
+  const keyBytes = utf8ToBytes(md5AbyssNumberHex(Number(sizeNum)));
+  const ct = aes256CtrXor(utf8ToBytes(pathStr), keyBytes, keyBytes.subarray(0, 16));
+  const b1 = safeBtoa(bytesToLatin1(ct)).replace(/=+$/g, "");
+  return safeBtoa(b1).replace(/=+$/g, "");
+}
+
+// ============================================================
 // Site HTTP Helpers
 // ============================================================
 
@@ -1081,25 +1264,49 @@ function extractUrls(text) {
 }
 
 // ============================================================
-// Stream Resolution (watch -> CryptoJS decrypt -> vpm -> m3u8)
+// Stream Resolution (watch -> CryptoJS decrypt -> vpm -> multi-source)
 // ============================================================
 
-function buildStreamCard(streamUrl, detail, metaInfo, audioLabel) {
+function formatByteSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return "";
+  if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+  return Math.round(n / (1024 * 1024)) + " MB";
+}
+
+function hostOfUrl(url) {
+  const m = String(url || "").match(/^https?:\/\/([^\/?#]+)/i);
+  return m ? m[1].toLowerCase() : "";
+}
+
+function sourceNameForM3u8(url) {
+  if (/motchill/i.test(url)) return "Motchill";
+  if (/rophim/i.test(url)) return "Rophim";
+  if (/loadvid/i.test(url)) return "LoadVid";
+  const h = hostOfUrl(url).replace(/^www\./i, "");
+  const first = h.split(".")[0] || "";
+  return first ? first.charAt(0).toUpperCase() + first.slice(1) : "Server";
+}
+
+function buildHlsStreamCard(streamUrl, detail, metaInfo, audioLabel, sourceName) {
   const headers = {
     "User-Agent": MOBILE_USER_AGENT,
     Referer: BASE_URL + "/",
   };
   const label = audioLabel || metaInfo.audioFallback || "";
   const titleLine = metaInfo.displayTitle || detail.title || "";
-  const subLine = (label ? label + " • " : "") + "FHD • HLS";
+  const srcName = sourceName || "Server";
+  const key = srcName.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  const subLine = (label ? label + " • " : "") + "FHD • HLS • " + srcName;
   return {
-    name: "Nothing-P • Baprang\nFHD HLS",
+    name: "Nothing-P • Baprang\n" + srcName + " HLS",
     title: titleLine + "\n" + subLine,
     url: streamUrl,
     type: "hls",
     behaviorHints: {
       notWebReady: false,
-      bingeGroup: "baprang-" + (metaInfo.slug || detail.slug || ""),
+      bingeGroup: "baprang-" + (metaInfo.slug || detail.slug || "") + "-" + key,
+      filename: key + ".m3u8",
       proxyHeaders: {
         request: headers,
       },
@@ -1113,8 +1320,65 @@ function buildStreamCard(streamUrl, detail, metaInfo, audioLabel) {
   };
 }
 
+function buildAbyssStreamCard(streamUrl, detail, metaInfo, audioLabel, src, referer) {
+  const headers = {
+    "User-Agent": MOBILE_USER_AGENT,
+    Referer: referer,
+  };
+  const qual = String(src.label || "HD");
+  const codec = String(src.codec || "h264").toUpperCase();
+  const sizeStr = formatByteSize(src.size);
+  const label = audioLabel || metaInfo.audioFallback || "";
+  const titleLine = metaInfo.displayTitle || detail.title || "";
+  const key = "abyss-" + qual.toLowerCase();
+  const subLine =
+    (label ? label + " • " : "") +
+    qual +
+    " • MP4 " +
+    codec +
+    (sizeStr ? " • " + sizeStr : "") +
+    " • Abyss";
+  return {
+    name: "Nothing-P • Baprang\nAbyss " + qual,
+    title: titleLine + "\n" + subLine,
+    url: streamUrl,
+    type: "mp4",
+    behaviorHints: {
+      notWebReady: true,
+      bingeGroup: "baprang-" + (metaInfo.slug || detail.slug || "") + "-" + key,
+      filename: key + ".mp4",
+      proxyHeaders: {
+        request: headers,
+      },
+      localProxy: {
+        enabled: true,
+        mode: "http-headers",
+        contentType: "video/mp4",
+        headers: headers,
+      },
+    },
+  };
+}
+
+function buildLoadVidStreamCard(streamUrl, detail, metaInfo, audioLabel) {
+  const label = audioLabel || metaInfo.audioFallback || "";
+  const titleLine = metaInfo.displayTitle || detail.title || "";
+  const subLine = (label ? label + " • " : "") + "HLS • LoadVid";
+  return {
+    name: "Nothing-P • Baprang\nLoadVid HLS",
+    title: titleLine + "\n" + subLine,
+    url: streamUrl,
+    type: "hls",
+    behaviorHints: {
+      notWebReady: false,
+      bingeGroup: "baprang-" + (metaInfo.slug || detail.slug || "") + "-loadvid",
+      filename: "loadvid.m3u8",
+    },
+  };
+}
+
 function addM3u8Candidate(list, rawUrl) {
-  const s = decodeHtml(String(rawUrl || "").trim());
+  const s = decodeHtml(String(rawUrl || "").trim()).replace(/\\\//g, "/");
   if (!/^https?:\/\//i.test(s)) return;
   if (!/\.m3u8(?:$|[?#])/i.test(s)) return;
   if (list.indexOf(s) === -1) list.push(s);
@@ -1137,6 +1401,134 @@ function collectHashParams(text, list) {
   }
 }
 
+function extractCookieByName(setCookieHeader, name) {
+  const re = new RegExp("(?:^|,\\s*)" + name + "=([^;,\\s]+)");
+  const m = String(setCookieHeader || "").match(re);
+  return m ? m[1] : "";
+}
+
+function extractLoadVidCookies(setCookieHeader) {
+  const names = ["XSRF-TOKEN", "prisave_session", "loadvid_session"];
+  const pairs = [];
+  for (let i = 0; i < names.length; i++) {
+    const val = extractCookieByName(setCookieHeader, names[i]);
+    if (val) pairs.push(names[i] + "=" + val);
+  }
+  return pairs.join("; ");
+}
+
+async function resolveAbyssStreams(providerUrl, detail, metaInfo, audioLabel, watchUrl) {
+  const out = [];
+  try {
+    let pageRes = await fetchText(providerUrl, watchUrl || BASE_URL + "/");
+    if ((!pageRes.ok || !pageRes.text) && watchUrl) {
+      pageRes = await fetchText(providerUrl, BASE_URL + "/");
+    }
+    if (!pageRes.ok || !pageRes.text) return out;
+
+    const dm = pageRes.text.match(/datas\s*=\s*"([^"]+)"/);
+    if (!dm || !dm[1]) return out;
+
+    const datas = JSON.parse(atob(dm[1]));
+    const mediaJson = abyssDecryptMedia(
+      datas.media,
+      datas.user_id + ":" + datas.slug + ":" + datas.md5_id
+    );
+    const media = JSON.parse(mediaJson);
+    const mp4 = media && media.mp4;
+    if (!mp4 || !Array.isArray(mp4.sources)) return out;
+
+    const domains = Array.isArray(mp4.domains) ? mp4.domains : [];
+    if (!domains.length) return out;
+
+    const originMatch = String(providerUrl).match(/^(https?:\/\/[^\/?#]+)/i);
+    const referer = (originMatch ? originMatch[1] : "https://abysscdn.com") + "/";
+
+    const sources = mp4.sources.slice().sort(function (a, b) {
+      const qa = parseInt(String((a && a.label) || "0"), 10) || 0;
+      const qb = parseInt(String((b && b.label) || "0"), 10) || 0;
+      return qb - qa;
+    });
+
+    const seenLabels = {};
+    for (let i = 0; i < sources.length && out.length < 3; i++) {
+      const src = sources[i];
+      if (!src || !src.size || src.res_id == null) continue;
+      if (src.status === false) continue;
+      const lblKey = String(src.label || "HD").toLowerCase();
+      if (seenLabels[lblKey]) continue;
+      seenLabels[lblKey] = true;
+      const sub = String(src.sub || "");
+      let dom = "";
+      for (let d = 0; d < domains.length; d++) {
+        if (sub && String(domains[d]).indexOf(sub) !== -1) {
+          dom = domains[d];
+          break;
+        }
+      }
+      if (!dom) dom = domains[0];
+      if (!dom) continue;
+
+      const urlPath =
+        "/mp4/" + datas.md5_id + "/" + src.res_id + "/" + src.size + "?v=" + datas.slug;
+      const enc = abyssEncryptSoraPath(urlPath, src.size);
+      const mp4Url = "https://" + dom + "/sora/" + src.size + "/" + enc;
+      out.push(buildAbyssStreamCard(mp4Url, detail, metaInfo, audioLabel, src, referer));
+    }
+  } catch (_) {}
+  return out;
+}
+
+async function resolveLoadVidStreams(pageUrl, watchUrl, detail, metaInfo, audioLabel) {
+  const out = [];
+  try {
+    const res = await fetch(pageUrl, {
+      headers: {
+        "User-Agent": MOBILE_USER_AGENT,
+        Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+        Referer: watchUrl || BASE_URL + "/",
+      },
+    });
+    if (!res || !res.ok) return out;
+    const html = await res.text();
+
+    const directMatch = html.match(/videoUrl:\s*'([^']+)'/);
+    if (directMatch && directMatch[1] && /\.m3u8/i.test(directMatch[1])) {
+      out.push(buildLoadVidStreamCard(directMatch[1], detail, metaInfo, audioLabel));
+      return out;
+    }
+
+    const csrfM = html.match(/name="csrf-token"\s+content="([^"]+)"/i);
+    const tokenM = html.match(/videoToken:\s*'([^']+)'/);
+    const hashM = html.match(/videoHash:\s*'([^']+)'/);
+    if (!csrfM || !tokenM || !hashM) return out;
+
+    const cookies = extractLoadVidCookies(res.headers.get("set-cookie") || "");
+    const r2 = await fetch("https://cdn.loadvid.com/videos/resolve-token", {
+      method: "POST",
+      headers: {
+        "User-Agent": MOBILE_USER_AGENT,
+        "Content-Type": "application/json",
+        "X-CSRF-TOKEN": csrfM[1],
+        Accept: "application/vnd.apple.mpegurl,*/*",
+        Origin: "https://cdn.loadvid.com",
+        Referer: pageUrl,
+        Cookie: cookies,
+      },
+      body: JSON.stringify({ token: tokenM[1], hash: hashM[1] }),
+    });
+    if (!r2 || !r2.ok) return out;
+    const m3u8Text = await r2.text();
+    if (!m3u8Text || m3u8Text.indexOf("#EXTM3U") === -1) return out;
+
+    const dataUrl =
+      "data:application/vnd.apple.mpegurl;base64," +
+      safeBtoa(bytesToLatin1(utf8ToBytes(m3u8Text)));
+    out.push(buildLoadVidStreamCard(dataUrl, detail, metaInfo, audioLabel));
+  } catch (_) {}
+  return out;
+}
+
 async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
   let watchUrl;
   if (/^https?:\/\//i.test(watchPath)) watchUrl = watchPath;
@@ -1147,75 +1539,134 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
 
   const watch = parseWatchPage(wRes.text);
   const audioLabel = watch.audioLabel || metaInfo.audioFallback || "";
+
   const m3u8Candidates = [];
+  const abyssCandidates = [];
+  const loadvidCandidates = [];
+  const playerPages = [];
+  const seenPages = {};
+  const seenAbyss = {};
+  const seenLoadVid = {};
+
+  function classifyUrl(raw) {
+    const s = decodeHtml(String(raw || "").trim()).replace(/\\\//g, "/");
+    if (!/^https?:\/\//i.test(s)) return;
+    if (/\.m3u8(?:$|[?#])/i.test(s)) {
+      addM3u8Candidate(m3u8Candidates, s);
+      return;
+    }
+    if (/abyss/i.test(s)) {
+      if (!seenAbyss[s]) {
+        seenAbyss[s] = true;
+        abyssCandidates.push(s);
+      }
+      return;
+    }
+    if (/cdn\.loadvid\.com\/videos\/play\//i.test(s)) {
+      if (!seenLoadVid[s]) {
+        seenLoadVid[s] = true;
+        loadvidCandidates.push(s);
+      }
+      return;
+    }
+    const hm = s.match(/[?&]hash=([A-Za-z0-9_\-=%]+)/i);
+    if (hm) {
+      decodeHashCandidate(hm[1], m3u8Candidates);
+      if (/play2\.php/i.test(s)) return;
+    }
+    if (/vpm\.php|play2\.php/i.test(s)) {
+      if (!seenPages[s]) {
+        seenPages[s] = true;
+        playerPages.push(s);
+      }
+    }
+  }
 
   // 1. Decrypt active CryptoJSAesDecrypt(...) payload(s) on watch page
-  const decryptedUrls = [];
-  const calls = watch.payloads.slice(0, 3);
-  for (let i = 0; i < calls.length; i++) {
+  const watchCalls = watch.payloads.slice(0, 6);
+  for (let i = 0; i < watchCalls.length; i++) {
     try {
-      const plain = cryptoJsAesDecrypt(calls[i].passphrase, calls[i].data);
+      const plain = cryptoJsAesDecrypt(watchCalls[i].passphrase, watchCalls[i].data);
       const urls = extractUrls(plain);
-      for (let j = 0; j < urls.length; j++) {
-        if (decryptedUrls.indexOf(urls[j]) === -1) decryptedUrls.push(urls[j]);
-      }
+      for (let j = 0; j < urls.length; j++) classifyUrl(urls[j]);
     } catch (_) {}
   }
 
-  // Direct m3u8 returned by decrypt
-  for (let k = 0; k < decryptedUrls.length; k++) {
-    addM3u8Candidate(m3u8Candidates, decryptedUrls[k]);
-  }
-
-  // 2. Fetch intermediate player page (vpm.php / play2.php) with watch URL as Referer
-  for (let p = 0; p < decryptedUrls.length; p++) {
-    const pageUrl = decryptedUrls[p];
-    if (/\.m3u8(?:$|[?#])/i.test(pageUrl)) continue;
-    if (!/^https?:\/\//i.test(pageUrl)) continue;
-
+  // 2. Fetch intermediate player pages (vpm.php / play2.php) with watch URL as Referer
+  for (let p = 0; p < playerPages.length && p < 4; p++) {
+    const pageUrl = playerPages[p];
     const pageRes = await fetchText(pageUrl, watchUrl);
     if (!pageRes.ok || !pageRes.text) continue;
     const clean = stripComments(pageRes.text);
 
-    // Raw hash=<base64> (typically directly enc-odes the .m3u8 URL)
+    // Raw hash=<base64> values (direct m3u8 URLs)
     collectHashParams(clean, m3u8Candidates);
 
-    // If raw hash did not yield an obvious player URL, decrypt inline CryptoJS calls
-    if (m3u8Candidates.length === 0) {
-      const pCalls = extractDecryptCalls(clean);
-      for (let c = 0; c < pCalls.length && c < 3; c++) {
-        try {
-          const plain2 = cryptoJsAesDecrypt(pCalls[c].passphrase, pCalls[c].data);
-          const urls2 = extractUrls(plain2);
-          for (let u = 0; u < urls2.length; u++) {
-            const pu = urls2[u];
-            if (/\.m3u8(?:$|[?#])/i.test(pu)) {
-              addM3u8Candidate(m3u8Candidates, pu);
-            } else {
-              const hm = pu.match(/[?&]hash=([A-Za-z0-9_\-=%]+)/i);
-              if (hm) decodeHashCandidate(hm[1], m3u8Candidates);
-            }
-          }
-        } catch (_) {}
-      }
+    // LoadVid embed URLs are usually plain text in vpm
+    const lvRe = /https?:\/\/cdn\.loadvid\.com\/videos\/play\/[A-Za-z0-9_-]+/gi;
+    let lm;
+    while ((lm = lvRe.exec(clean)) !== null) classifyUrl(lm[0]);
+
+    // Inline encrypted payloads (Encrypt/Encrypt5 -> play2, Encrypt6 -> Abyss)
+    const pCalls = extractDecryptCalls(clean);
+    for (let c = 0; c < pCalls.length && c < 8; c++) {
+      try {
+        const plain2 = cryptoJsAesDecrypt(pCalls[c].passphrase, pCalls[c].data);
+        const urls2 = extractUrls(plain2);
+        for (let u = 0; u < urls2.length; u++) classifyUrl(urls2[u]);
+      } catch (_) {}
     }
   }
 
-  if (m3u8Candidates.length === 0) return [];
+  const streams = [];
+  const seenStreamUrls = {};
 
-  // Prefer motchill59 primary; fallback to any non-rophim then first candidate
-  let chosen = "";
+  // 3. HLS sources (Motchill, Rophim, ...), one card per server
+  const seenHlsSources = {};
   for (let a = 0; a < m3u8Candidates.length; a++) {
-    if (/motchill/i.test(m3u8Candidates[a])) { chosen = m3u8Candidates[a]; break; }
+    const url = m3u8Candidates[a];
+    if (seenStreamUrls[url]) continue;
+    const sourceName = sourceNameForM3u8(url);
+    const sourceKey = sourceName.toLowerCase();
+    if (seenHlsSources[sourceKey]) continue;
+    seenHlsSources[sourceKey] = true;
+    seenStreamUrls[url] = true;
+    streams.push(buildHlsStreamCard(url, detail, metaInfo, audioLabel, sourceName));
   }
-  if (!chosen) {
-    for (let b = 0; b < m3u8Candidates.length; b++) {
-      if (!/rophim/i.test(m3u8Candidates[b])) { chosen = m3u8Candidates[b]; break; }
+
+  // 4. AbyssCDN MP4 sources (1080p / 720p / 480p)
+  for (let b = 0; b < abyssCandidates.length && b < 2; b++) {
+    const cards = await resolveAbyssStreams(
+      abyssCandidates[b],
+      detail,
+      metaInfo,
+      audioLabel,
+      watchUrl
+    );
+    for (let k = 0; k < cards.length; k++) {
+      if (seenStreamUrls[cards[k].url]) continue;
+      seenStreamUrls[cards[k].url] = true;
+      streams.push(cards[k]);
     }
   }
-  if (!chosen) chosen = m3u8Candidates[0];
 
-  return [buildStreamCard(chosen, detail, metaInfo, audioLabel)];
+  // 5. LoadVid HLS (POST resolve-token -> data: manifest)
+  for (let c = 0; c < loadvidCandidates.length && c < 2; c++) {
+    const cards = await resolveLoadVidStreams(
+      loadvidCandidates[c],
+      watchUrl,
+      detail,
+      metaInfo,
+      audioLabel
+    );
+    for (let k2 = 0; k2 < cards.length; k2++) {
+      if (seenStreamUrls[cards[k2].url]) continue;
+      seenStreamUrls[cards[k2].url] = true;
+      streams.push(cards[k2]);
+    }
+  }
+
+  return streams;
 }
 
 // ============================================================
