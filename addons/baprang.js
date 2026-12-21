@@ -94,7 +94,7 @@ for (let gj = 0; gj < GENRE_CATALOGS.length; gj++) {
 
 const manifest = {
   id: "community.baprang.local",
-  version: "1.2.0",
+  version: "1.2.1",
   name: "Nothing-P • Baprang",
   description:
     "Phim Vietsub, Lồng Tiếng, Thuyết Minh từ Baprang (tự lấy domain động từ phimlongtieng.app; nhiều nguồn: Motchill HLS, Rophim HLS, Abyss MP4, LoadVid HLS; giải mã CryptoJS PBKDF2-SHA512 + AES-256-CBC, Abyss AES-256-CTR + MD5)",
@@ -1455,6 +1455,8 @@ async function resolveAbyssStreams(providerUrl, detail, metaInfo, audioLabel, wa
       const src = sources[i];
       if (!src || !src.size || src.res_id == null) continue;
       if (src.status === false) continue;
+      const qNum = parseInt(String(src.label || ""), 10);
+      if (isNaN(qNum) || qNum < 1080) continue;
       const lblKey = String(src.label || "HD").toLowerCase();
       if (seenLabels[lblKey]) continue;
       seenLabels[lblKey] = true;
@@ -1634,7 +1636,7 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
     streams.push(buildHlsStreamCard(url, detail, metaInfo, audioLabel, sourceName));
   }
 
-  // 4. AbyssCDN MP4 sources (1080p / 720p / 480p)
+  // 4. AbyssCDN MP4 sources (1080p+)
   for (let b = 0; b < abyssCandidates.length && b < 2; b++) {
     const cards = await resolveAbyssStreams(
       abyssCandidates[b],
