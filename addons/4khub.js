@@ -629,7 +629,7 @@ async function resolveHubChain(gmUrl) {
 async function probeDirect(url) {
   try {
     const r = await fetch(normalizeUrl(url), {
-      headers: { "User-Agent": UA, Range: "bytes=0-1023" },
+      headers: { "User-Agent": UA, Range: "bytes=0-1048575" },
       redirect: "follow",
     });
     if (!r.ok || (r.status !== 200 && r.status !== 206)) return null;
@@ -1013,7 +1013,12 @@ async function handleStream({ type, id, env, deadlineAt }) {
         if (d.size && !q.size) q.size = d.size;
         let media = null;
         if (d.kind === "r2") {
-          media = { url: d.href, finalUrl: d.href, status: 206, kind: "mkv" };
+          media = {
+            url: normalizeUrl(d.href),
+            finalUrl: normalizeUrl(d.href),
+            status: 206,
+            kind: "mkv",
+          };
         } else {
           try {
             media = await probeDirect(d.href);
@@ -1035,7 +1040,7 @@ async function handleStream({ type, id, env, deadlineAt }) {
             (q.label || "HD") +
             (d.kind === "r2" ? " ⚡" : ""),
           title: titleLines.join("\n"),
-          url: d.href,
+          url: normalizeUrl(d.href),
           audio: audioInfo,
           behaviorHints: {
             notWebReady: true,
@@ -1634,7 +1639,7 @@ function titleOf(html) {
 async function probeDirect(url) {
   try {
     const r = await fetch(normalizeUrl(url), {
-      headers: { "User-Agent": UA, Range: "bytes=0-1023" },
+      headers: { "User-Agent": UA, Range: "bytes=0-1048575" },
       redirect: "follow",
     });
     if (!r.ok || (r.status !== 200 && r.status !== 206)) return null;
@@ -2139,7 +2144,7 @@ async function handleStream({ type, id, env, deadlineAt }) {
             (q.label || "HD") +
             (d.kind === "r2" ? " ⚡" : ""),
           title: titleLines.join("\n"),
-          url: d.href,
+          url: normalizeUrl(d.href),
           audio: audioInfo,
           behaviorHints: {
             notWebReady: true,
@@ -2174,10 +2179,10 @@ async function handleStream({ type, id, env, deadlineAt }) {
 
 const manifest = {
   id: "community.4khub.local",
-  version: "1.0.3",
+  version: "1.0.4",
   name: "Nothing-P • 4KHub",
   description:
-    "Phim 4K/1080p gộp 4KHDHub + HDHub4u: chỉ trả chất lượng 2160p/1080p, hiển thị nhãn + dòng kiểu Fiml4K kèm dòng âm thanh (AC3/EAC3/DTS/TrueHD/Atmos...), không có catalog (chỉ meta + stream), CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
+    "Phim 4K/1080p gộp 4KHDHub + HDHub4u: chỉ trả chất lượng 2160p/1080p, hiển thị nhãn + dòng kiểu Fiml4K kèm dòng âm thanh (AC3/EAC3/DTS/TrueHD/Atmos...), không có catalog (chỉ meta + stream), chuẩn hoá URL + probe 1MB để loại mirror chết, CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
   idPrefixes: ["4khub", "tmdb", "imdb", "tt"],
   resources: [
     { name: "meta", types: ["movie", "series"], idPrefixes: ["4khub"] },
