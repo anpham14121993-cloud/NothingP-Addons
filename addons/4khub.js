@@ -574,9 +574,9 @@ function extractDirectLinks(html) {
 
 function candidatePriority(kind) {
   if (kind === "r2") return 1;
-  if (kind === "workers") return 2;
-  if (kind === "pixeldrain") return 3;
-  if (kind === "cloudpaglu") return 4;
+  if (kind === "pixeldrain") return 2;
+  if (kind === "cloudpaglu") return 3;
+  if (kind === "workers") return 4;
   if (kind === "instadl") return 5;
   return 9;
 }
@@ -626,33 +626,84 @@ async function resolveHubChain(gmUrl) {
   };
 }
 
-async function probeDirect(url) {
+async function probeDirect(url, kind) {
+  const u = normalizeUrl(url);
+  const k = String(kind || "").toLowerCase();
+  const ctOk = (ct) =>
+    /video\/(matroska|x-matroska|mp4|webm|quicktime|mp2t)|matroska|octet-stream/.test(ct);
+
+  // Workers/GDFlix and PixelDrain support HEAD: fast liveness + quota check without
+  // downloading a probe body. A quota-exceeded worker returns 403 even when a cached
+  // small GET range may still answer 206.
+  if (k === "workers" || k === "pixeldrain") {
+    try {
+      const h = await fetch(u, {
+        method: "HEAD",
+        headers: { "User-Agent": UA },
+        redirect: "follow",
+      });
+      const hct = String(h.headers.get("content-type") || "").toLowerCase();
+      if (h.ok && (h.status === 200 || h.status === 206) && ctOk(hct)) {
+        return {
+          url: url,
+          finalUrl: h.url || url,
+          status: h.status,
+          kind: "mkv",
+          ct: hct,
+          range: String(h.headers.get("content-range") || ""),
+          acao: String(h.headers.get("access-control-allow-origin") || ""),
+        };
+      }
+      if (h.status && h.status !== 405 && h.status !== 501 && h.status !== 0) {
+        return null;
+      }
+    } catch (_) {}
+  }
+
   try {
-    const r = await fetch(normalizeUrl(url), {
-      headers: { "User-Agent": UA, Range: "bytes=0-1048575" },
+    const useTail = k === "workers";
+    const r = await fetch(u, {
+      headers: {
+        "User-Agent": UA,
+        Range: useTail ? "bytes=1048576-1114111" : "bytes=0-65535",
+      },
       redirect: "follow",
     });
     if (!r.ok || (r.status !== 200 && r.status !== 206)) return null;
     const buf = await r.arrayBuffer();
     const b = new Uint8Array(buf);
+    const ct = String(r.headers.get("content-type") || "").toLowerCase();
+    const range = String(r.headers.get("content-range") || "");
+    if (useTail) {
+      if (r.status !== 206 || b.length < 32768) return null;
+      if (!ctOk(ct) && !(b.length >= 65536 && range)) return null;
+      return {
+        url: url,
+        finalUrl: r.url || url,
+        status: r.status,
+        kind: "video",
+        ct: ct,
+        range: range,
+        acao: String(r.headers.get("access-control-allow-origin") || ""),
+      };
+    }
     if (b.length < 12) return null;
     const m0 = b[0];
     const m1 = b[1];
     const m2 = b[2];
     const m3 = b[3];
-    const ct = String(r.headers.get("content-type") || "").toLowerCase();
-    let kind = "";
-    if (m0 === 0x1a && m1 === 0x45 && m2 === 0xdf && m3 === 0xa3) kind = "mkv";
-    else if (m0 === 0x47 && b.length > 376 && b[188] === 0x47) kind = "ts";
+    let videoKind = "";
+    if (m0 === 0x1a && m1 === 0x45 && m2 === 0xdf && m3 === 0xa3) videoKind = "mkv";
+    else if (m0 === 0x47 && b.length > 376 && b[188] === 0x47) videoKind = "ts";
     else if (
       b.length > 7 &&
       ((b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) ||
         (b[4] === 0x73 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) ||
         (b[4] === 0x6d && b[5] === 0x6f && b[6] === 0x6f && b[7] === 0x66))
     ) {
-      kind = "mp4";
+      videoKind = "mp4";
     } else if (/video\/(matroska|x-matroska|mp4|webm|quicktime)/.test(ct)) {
-      kind = "video";
+      videoKind = "video";
     } else {
       return null;
     }
@@ -660,9 +711,9 @@ async function probeDirect(url) {
       url: url,
       finalUrl: r.url || url,
       status: r.status,
-      kind: kind,
+      kind: videoKind,
       ct: ct,
-      range: String(r.headers.get("content-range") || ""),
+      range: range,
       acao: String(r.headers.get("access-control-allow-origin") || ""),
     };
   } catch (_) {
@@ -962,10 +1013,15 @@ async function handleStream({ type, id, env, deadlineAt }) {
     }
     if (sources.length === 0) return { streams: [] };
 
-    // Return ALL quality variants (4K / 1080p / 720p / ...) sorted by resolution desc.
-    // QuickJS fetch is synchronous (sequential host calls), so each variant resolves one
-    // chain and emits ONE alive mirror within the shared deadline. R2 signed URLs are
-    // trusted (freshly minted by gamerxyt, verified 206 + magic 1a45dfa3) and skip the probe.
+    // Deduplicate page entries that point to the same chain, then keep only 4K/1080p.
+    const seenGm = {};
+    const uniqueSources = [];
+    for (let i = 0; i < sources.length; i++) {
+      if (!sources[i].gmUrl || seenGm[sources[i].gmUrl]) continue;
+      seenGm[sources[i].gmUrl] = 1;
+      uniqueSources.push(sources[i]);
+    }
+    sources = uniqueSources;
     for (let i = 0; i < sources.length; i++) {
       sources[i]._rank = qualityRank(sources[i].qualityText);
       sources[i]._q = qualityInfo(sources[i].qualityText);
@@ -978,12 +1034,64 @@ async function handleStream({ type, id, env, deadlineAt }) {
 
     const streams = [];
     const seenUrl = {};
+    const seenCandidate = {};
+    const emittedSource = {};
+    const candidates = [];
+    const hasQ = { 2160: false, 1080: false };
     const epTag = isSeries ? " • S" + pad2(season) + "E" + pad2(episode) : "";
     const deadline = deadlineAt || startedAt + 19000;
 
-    for (let i = 0; i < sources.length; i++) {
-      if (Date.now() > deadline) break;
-      const s = sources[i];
+    const emit = function (d, q, audioInfo) {
+      if (!d || !d.href || seenUrl[d.href]) return false;
+      if (d.size && !q.size) q.size = d.size;
+      const qLabel = qualityDisplay(q) || "HD";
+      const titleLines = [
+        head.name + (head.year ? " (" + head.year + ")" : "") + epTag,
+        "4KHDHub • " + serverLabel(d.kind) + " • " + qLabel,
+      ];
+      streams.push({
+        name:
+          "Nothing-P • 4KHDHub\n" +
+          (q.label || "HD") +
+          (d.kind === "r2" ? " ⚡" : ""),
+        title: titleLines.join("\n"),
+        url: normalizeUrl(d.href),
+        audio: audioInfo,
+        behaviorHints: {
+          notWebReady: true,
+          bingeGroup:
+            "4kh-" +
+            slug +
+            "-" +
+            (q.label || "hd") +
+            (isSeries ? "-s" + pad2(season) : ""),
+        },
+      });
+      seenUrl[d.href] = 1;
+      if (q.res === 2160) hasQ[2160] = true;
+      if (q.res === 1080) hasQ[1080] = true;
+      return true;
+    };
+
+    // Resolve 1080p chains before 4K so that if chain resolution runs long, the
+    // lighter 1080p entries (more likely to have a live mirror) are already queued.
+    const chainOrder = sources.slice().sort((a, b) => {
+      const a1080 = a._q && a._q.res === 1080 ? 0 : 1;
+      const b1080 = b._q && b._q.res === 1080 ? 0 : 1;
+      if (a1080 !== b1080) return a1080 - b1080;
+      return (b._rank || 0) - (a._rank || 0);
+    });
+
+    // Phase 1: resolve chains sequentially (QuickJS fetch is synchronous). R2 signed
+    // URLs are trusted (freshly minted + verified 206 + magic 1a45dfa3) and emitted
+    // immediately; other mirrors are queued so slow quota-dead workers do not block
+    // PixelDrain/CloudPaglu mirrors that appear later in the list.
+    const chainDeadline = Math.min(deadline - 5500, Date.now() + 7000);
+    for (let i = 0; i < chainOrder.length; i++) {
+      if (streams.length >= 6) break;
+      if (Date.now() > deadline - 3500) break;
+      if (Date.now() > chainDeadline && (streams.length > 0 || candidates.length > 0)) break;
+      const s = chainOrder[i];
       let chain = null;
       try {
         chain = await resolveHubChain(s.gmUrl);
@@ -1001,61 +1109,64 @@ async function handleStream({ type, id, env, deadlineAt }) {
         const sz = String(s.sizeHint).match(/(\d+(?:\.\d+)?\s*(?:GB|MB|TB))/i);
         if (sz) q.size = sz[1].replace(/\s+/g, " ").toUpperCase();
       }
-
       const audioInfo = extractAudioInfo(
         qText + " " + (s.sizeHint || "") + " " + (head.name || "")
       );
 
-      // Try up to 3 mirrors in priority order; emit the first alive mirror for this variant.
+      const r2 = ordered.find((d) => d.kind === "r2");
+      if (r2) {
+        if (emit(r2, q, audioInfo)) emittedSource[s.gmUrl] = 1;
+        continue;
+      }
       for (let j = 0; j < ordered.length && j < 3; j++) {
-        if (Date.now() > deadline) break;
         const d = ordered[j];
-        if (d.size && !q.size) q.size = d.size;
-        let media = null;
-        if (d.kind === "r2") {
-          media = {
-            url: normalizeUrl(d.href),
-            finalUrl: normalizeUrl(d.href),
-            status: 206,
-            kind: "mkv",
-          };
-        } else {
-          try {
-            media = await probeDirect(d.href);
-          } catch (_) {
-            media = null;
-          }
-        }
-        if (!media) continue;
-        if (seenUrl[d.href]) break;
-        seenUrl[d.href] = 1;
-        const qLabel = qualityDisplay(q) || "HD";
-        const titleLines = [
-          head.name + (head.year ? " (" + head.year + ")" : "") + epTag,
-          "4KHDHub • " + serverLabel(d.kind) + " • " + qLabel,
-        ];
-        streams.push({
-          name:
-            "Nothing-P • 4KHDHub\n" +
-            (q.label || "HD") +
-            (d.kind === "r2" ? " ⚡" : ""),
-          title: titleLines.join("\n"),
-          url: normalizeUrl(d.href),
-          audio: audioInfo,
-          behaviorHints: {
-            notWebReady: true,
-            bingeGroup:
-              "4kh-" +
-              slug +
-              "-" +
-              (q.label || "hd") +
-              (isSeries ? "-s" + pad2(season) : ""),
-          },
-        });
-        break;
+        if (seenUrl[d.href] || seenCandidate[d.href]) continue;
+        seenCandidate[d.href] = 1;
+        candidates.push({ d: d, sourceIndex: s.gmUrl, q: q, audioInfo: audioInfo });
       }
     }
-    return { streams: streams.slice(0, 16) };
+
+    // Phase 2: verify queued mirrors. Non-worker mirrors first (PixelDrain/CloudPaglu),
+    // then 1080p workers before heavy 4K workers, highest resolution first in each group.
+    candidates.sort((a, b) => {
+      const aw = a.d.kind === "workers" ? 1 : 0;
+      const bw = b.d.kind === "workers" ? 1 : 0;
+      if (aw !== bw) return aw - bw;
+      const a1080 = a.q && a.q.res === 1080 ? 0 : 1;
+      const b1080 = b.q && b.q.res === 1080 ? 0 : 1;
+      if (a1080 !== b1080) return a1080 - b1080;
+      const ar = (a.q && a.q.res) || 0;
+      const br = (b.q && b.q.res) || 0;
+      if (ar !== br) return br - ar;
+      return candidatePriority(a.d.kind) - candidatePriority(b.d.kind);
+    });
+    const probeDeadline = deadline - 2000;
+    let failedAfterHit = 0;
+    for (let ci = 0; ci < candidates.length; ci++) {
+      if (Date.now() > probeDeadline) break;
+      if (streams.length >= 4 && hasQ[2160] && hasQ[1080]) break;
+      if (streams.length >= 5) break;
+      if (streams.length >= 2 && hasQ[2160] && hasQ[1080]) break;
+      if (streams.length > 0 && failedAfterHit >= (streams.length >= 2 ? 1 : 2)) break;
+      const c = candidates[ci];
+      if (emittedSource[c.sourceIndex]) continue;
+      if (seenUrl[c.d.href]) continue;
+      let media = null;
+      try {
+        media = await probeDirect(c.d.href, c.d.kind);
+      } catch (_) {
+        media = null;
+      }
+      if (!media) {
+        if (streams.length > 0) failedAfterHit++;
+        continue;
+      }
+      if (emit(c.d, c.q, c.audioInfo)) {
+        emittedSource[c.sourceIndex] = 1;
+        failedAfterHit = 0;
+      }
+    }
+    return { streams: streams.slice(0, 12) };
   } catch (_) {
     return { streams: [] };
   }
@@ -1477,7 +1588,7 @@ function parseHdDetail(html, isSeries) {
   };
 }
 
-function parsePrepareHref(rawHref) {
+function parsePrepareHref(rawHref, rawLabel) {
   const href = decodeEntities(String(rawHref || ""));
   const q = href.indexOf("?");
   if (q < 0) return null;
@@ -1508,16 +1619,17 @@ function parsePrepareHref(rawHref) {
     prepare: resolveUrl(SITE, href),
     inner: decodeEntities(inner.trim()),
     title: fixMojibake(title),
+    anchor: rawLabel ? fixMojibake(stripTags(rawLabel)) : "",
   };
 }
 
 function parseHdPrepares(html) {
   const out = [];
   const seen = {};
-  const re = /href=["']([^"']*\/download-prepare\?[^"']*)["']/gi;
+  const re = /<a\b[^>]*href=["']([^"']*\/download-prepare\?[^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi;
   let m;
   while ((m = re.exec(html))) {
-    const p = parsePrepareHref(m[1]);
+    const p = parsePrepareHref(m[1], m[2]);
     if (!p) continue;
     if (seen[p.prepare]) continue;
     seen[p.prepare] = 1;
@@ -1526,33 +1638,50 @@ function parseHdPrepares(html) {
   return out;
 }
 
+function parseHdEpisodeNumbers(title, badge, seasonIdx) {
+  const t = String(title || "");
+  if (/season\s*(zip|pack)|complete\s+season|season\s+\d+\s*(zip|pack)/i.test(t)) {
+    return { season: 0, episode: 0, seasonPack: true };
+  }
+  let season = 0;
+  let episode = 0;
+  const seM = t.match(/S(\d{1,2})\s*[.\- ]?\s*E(\d{1,3})/i);
+  if (seM) {
+    season = parseInt(seM[1], 10) || 0;
+    episode = parseInt(seM[2], 10) || 0;
+  }
+  if (!season) {
+    const sM = t.match(/\bSeason\s*(\d{1,2})\b/i);
+    if (sM) season = parseInt(sM[1], 10) || 0;
+  }
+  if (!episode) {
+    const eM = t.match(/\bEpisode\s*(\d{1,3})\b/i) || t.match(/\bEp\s*(\d{1,3})\b/i);
+    if (eM) episode = parseInt(eM[1], 10) || 0;
+  }
+  const bm = String(badge || "").match(/S(\d{1,2})\s*E(\d{1,3})/i);
+  if (bm) {
+    if (!season) season = parseInt(bm[1], 10) || 0;
+    if (!episode) episode = parseInt(bm[2], 10) || 0;
+  }
+  if (!season && seasonIdx) season = parseInt(seasonIdx, 10) || 0;
+  return { season: season, episode: episode, seasonPack: false };
+}
+
 function parseHdEpisodes(html) {
   const out = [];
   const parts = String(html || "").split(/class=["']episode-card["']/i).slice(1);
   for (let i = 0; i < parts.length; i++) {
     const chunk = parts[i].split(/class=["']episode-card["']/i)[0];
-    let season = 0;
-    let episode = 0;
-    const bm = chunk.match(/class=["'][^"']*episode-number-badge[^"']*["'][^>]*>\s*S(\d{1,2})\s*E(\d{1,3})/i);
-    if (bm) {
-      season = parseInt(bm[1], 10) || 0;
-      episode = parseInt(bm[2], 10) || 0;
-    }
+    const bm = chunk.match(/class=["'][^"']*episode-number-badge[^"']*["'][^>]*>([\s\S]*?)<\//i);
+    const badge = bm ? stripTags(bm[1]) : "";
     const tm = chunk.match(/class=["'][^"']*episode-title[^"']*["'][^>]*>([\s\S]*?)<\/h4>/i);
     const title = tm ? stripTags(tm[1]) : "";
-    if (!season || !episode) {
-      const sm = title.match(/Season\s*(\d{1,2})\D+Episode\s*(\d{1,3})/i);
-      if (sm) {
-        season = parseInt(sm[1], 10) || 0;
-        episode = parseInt(sm[2], 10) || 0;
-      }
-    }
-    if (!season || !episode) {
-      const dm = chunk.match(/data-season-idx=["'](\d{1,2})["']/i);
-      const em = chunk.match(/Episode\s*(\d{1,3})/i);
-      if (dm) season = parseInt(dm[1], 10) || 0;
-      if (em && !episode) episode = parseInt(em[1], 10) || 0;
-    }
+    const dim = chunk.match(/data-season-idx=["'](\d{1,2})["']/i);
+    const nums = parseHdEpisodeNumbers(title, badge, dim ? dim[1] : "");
+    if (nums.seasonPack) continue;
+    const season = nums.season;
+    const episode = nums.episode;
+    if (!episode) continue;
     const pm = chunk.match(/href=["']([^"']*download-prepare[^"']*)["']/i);
     const prepare = pm ? parsePrepareHref(pm[1]) : null;
     if (!prepare) continue;
@@ -1605,9 +1734,9 @@ function extractDirectLinks(html) {
 
 function candidatePriority(kind) {
   if (kind === "r2") return 1;
-  if (kind === "workers") return 2;
+  if (kind === "pixeldrain") return 2;
   if (kind === "cloudpaglu") return 3;
-  if (kind === "pixeldrain") return 4;
+  if (kind === "workers") return 4;
   if (kind === "instadl") return 5;
   return 9;
 }
@@ -1636,33 +1765,84 @@ function titleOf(html) {
     .trim();
 }
 
-async function probeDirect(url) {
+async function probeDirect(url, kind) {
+  const u = normalizeUrl(url);
+  const k = String(kind || "").toLowerCase();
+  const ctOk = (ct) =>
+    /video\/(matroska|x-matroska|mp4|webm|quicktime|mp2t)|matroska|octet-stream/.test(ct);
+
+  // Workers/GDFlix and PixelDrain support HEAD: fast liveness + quota check without
+  // downloading a probe body. A quota-exceeded worker returns 403 even when a cached
+  // small GET range may still answer 206.
+  if (k === "workers" || k === "pixeldrain") {
+    try {
+      const h = await fetch(u, {
+        method: "HEAD",
+        headers: { "User-Agent": UA },
+        redirect: "follow",
+      });
+      const hct = String(h.headers.get("content-type") || "").toLowerCase();
+      if (h.ok && (h.status === 200 || h.status === 206) && ctOk(hct)) {
+        return {
+          url: url,
+          finalUrl: h.url || url,
+          status: h.status,
+          kind: "mkv",
+          ct: hct,
+          range: String(h.headers.get("content-range") || ""),
+          acao: String(h.headers.get("access-control-allow-origin") || ""),
+        };
+      }
+      if (h.status && h.status !== 405 && h.status !== 501 && h.status !== 0) {
+        return null;
+      }
+    } catch (_) {}
+  }
+
   try {
-    const r = await fetch(normalizeUrl(url), {
-      headers: { "User-Agent": UA, Range: "bytes=0-1048575" },
+    const useTail = k === "workers";
+    const r = await fetch(u, {
+      headers: {
+        "User-Agent": UA,
+        Range: useTail ? "bytes=1048576-1114111" : "bytes=0-65535",
+      },
       redirect: "follow",
     });
     if (!r.ok || (r.status !== 200 && r.status !== 206)) return null;
     const buf = await r.arrayBuffer();
     const b = new Uint8Array(buf);
+    const ct = String(r.headers.get("content-type") || "").toLowerCase();
+    const range = String(r.headers.get("content-range") || "");
+    if (useTail) {
+      if (r.status !== 206 || b.length < 32768) return null;
+      if (!ctOk(ct) && !(b.length >= 65536 && range)) return null;
+      return {
+        url: url,
+        finalUrl: r.url || url,
+        status: r.status,
+        kind: "video",
+        ct: ct,
+        range: range,
+        acao: String(r.headers.get("access-control-allow-origin") || ""),
+      };
+    }
     if (b.length < 12) return null;
     const m0 = b[0];
     const m1 = b[1];
     const m2 = b[2];
     const m3 = b[3];
-    const ct = String(r.headers.get("content-type") || "").toLowerCase();
-    let kind = "";
-    if (m0 === 0x1a && m1 === 0x45 && m2 === 0xdf && m3 === 0xa3) kind = "mkv";
-    else if (m0 === 0x47 && b.length > 376 && b[188] === 0x47) kind = "ts";
+    let videoKind = "";
+    if (m0 === 0x1a && m1 === 0x45 && m2 === 0xdf && m3 === 0xa3) videoKind = "mkv";
+    else if (m0 === 0x47 && b.length > 376 && b[188] === 0x47) videoKind = "ts";
     else if (
       b.length > 7 &&
       ((b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) ||
         (b[4] === 0x73 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) ||
         (b[4] === 0x6d && b[5] === 0x6f && b[6] === 0x6f && b[7] === 0x66))
     ) {
-      kind = "mp4";
+      videoKind = "mp4";
     } else if (/video\/(matroska|x-matroska|mp4|webm|quicktime)/.test(ct)) {
-      kind = "video";
+      videoKind = "video";
     } else {
       return null;
     }
@@ -1670,9 +1850,9 @@ async function probeDirect(url) {
       url: url,
       finalUrl: r.url || url,
       status: r.status,
-      kind: kind,
+      kind: videoKind,
       ct: ct,
-      range: String(r.headers.get("content-range") || ""),
+      range: range,
       acao: String(r.headers.get("access-control-allow-origin") || ""),
     };
   } catch (_) {
@@ -2045,46 +2225,81 @@ async function handleStream({ type, id, env, deadlineAt }) {
     if (!det.ok || !det.text) return { streams: [] };
     const head = parseHdDetail(det.text, isSeries);
 
-    // Collect download sources
+    // Collect only 4K/1080p sources. Movie prepare titles repeat every quality from the
+    // page heading, so the real quality comes from the anchor label ("4K", "1080p"...)
+    // plus the file name returned by the chain. Series cards get season/episode from the
+    // title (the site badge is off by one when a Season Zip card is present).
     const sources = [];
+    const seenInner = {};
     if (isSeries) {
       const eps = parseHdEpisodes(det.text);
       for (let i = 0; i < eps.length; i++) {
         const e = eps[i];
         if (e.season !== season || e.episode !== episode) continue;
+        const qInfo = qualityInfo(e.title + " " + (e.prepare && e.prepare.anchor ? e.prepare.anchor : ""));
+        // Unknown quality is common on series cards (e.g. "Season 5 Episode 1");
+        // resolve the chain and read the real resolution from the file title.
+        if (qInfo.res && qInfo.res !== 2160 && qInfo.res !== 1080) continue;
+        if (seenInner[e.prepare.inner]) continue;
+        seenInner[e.prepare.inner] = 1;
         sources.push({
           prepare: e.prepare,
           titleText: e.title + " " + e.prepare.title,
+          qualityText: e.title + " " + (e.prepare.anchor || ""),
+          resHint: qInfo.res,
+          sizeHint: qInfo.size || "",
         });
       }
       if (sources.length === 0) {
         const preps = parseHdPrepares(det.text);
-        for (let i = 0; i < preps.length && sources.length < 1; i++) {
+        for (let i = 0; i < preps.length; i++) {
           const p = preps[i];
-          const sm = p.title.match(/Season\s*(\d{1,2})\D+Episode\s*(\d{1,3})/i);
-          if (!sm) continue;
-          if (parseInt(sm[1], 10) === season && parseInt(sm[2], 10) === episode) {
-            sources.push({ prepare: p, titleText: p.title });
-          }
+          const nums = parseHdEpisodeNumbers(p.title, "", "");
+          if (nums.season !== season || nums.episode !== episode) continue;
+          const qInfo = qualityInfo(p.title + " " + (p.anchor || ""));
+          if (qInfo.res && qInfo.res !== 2160 && qInfo.res !== 1080) continue;
+          if (seenInner[p.inner]) continue;
+          seenInner[p.inner] = 1;
+          sources.push({
+            prepare: p,
+            titleText: p.title,
+            qualityText: p.title + " " + (p.anchor || ""),
+            resHint: qInfo.res,
+            sizeHint: qInfo.size || "",
+          });
         }
       }
     } else {
       const preps = parseHdPrepares(det.text);
-      for (let i = 0; i < preps.length && sources.length < 2; i++) {
-        sources.push({ prepare: preps[i], titleText: preps[i].title });
+      for (let i = 0; i < preps.length; i++) {
+        const p = preps[i];
+        if (seenInner[p.inner]) continue;
+        const aq = qualityInfo(p.anchor || "");
+        if (aq.res && aq.res !== 2160 && aq.res !== 1080) continue;
+        seenInner[p.inner] = 1;
+        sources.push({
+          prepare: p,
+          titleText: p.title,
+          qualityText: p.anchor || p.title,
+          resHint: aq.res || 0,
+          sizeHint: aq.size || "",
+        });
       }
     }
     if (sources.length === 0) return { streams: [] };
+    sources.sort((a, b) => (b.resHint || 0) - (a.resHint || 0));
 
     const streams = [];
     const seenUrl = {};
     const epTag = isSeries ? " • S" + pad2(season) + "E" + pad2(episode) : "";
     const deadline = deadlineAt || startedAt + 19000;
-    const maxSources = isSeries ? 1 : 2;
+    const maxSources = Math.min(sources.length, 6);
+    const h1M = det.text.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+    const h1Text = h1M ? stripTags(h1M[1]) : "";
 
     for (let si = 0; si < sources.length && si < maxSources; si++) {
-      if (streams.length > 0 && Date.now() > deadline) break;
-      if (Date.now() > deadline + 1000) break;
+      if (Date.now() > deadline) break;
+      if (streams.length >= 6) break;
       const src = sources[si];
       const p = src.prepare;
       let chain = null;
@@ -2101,37 +2316,65 @@ async function handleStream({ type, id, env, deadlineAt }) {
       const ordered = orderDirects(chain.direct || []);
       if (ordered.length === 0) continue;
 
+      const fileQ = qualityInfo(chain.fileTitle || "");
+      const res = fileQ.res || src.resHint || 0;
+      if (res !== 2160 && res !== 1080) continue;
       const q = qualityInfo(
-        (chain.fileTitle || "") + " " + (src.titleText || "")
+        String(res) +
+          "p " +
+          (chain.fileTitle || "") +
+          " " +
+          (src.qualityText || "") +
+          " " +
+          (src.titleText || "") +
+          " " +
+          (p.anchor || "")
       );
-      if (q.res !== 2160 && q.res !== 1080) continue;
-      if (chain.size && !q.size) q.size = chain.size;
+      q.res = res;
+      q.label = res === 2160 ? "2160p 4K" : "1080p";
+      if (chain.size) {
+        q.size = chain.size;
+      } else if (!q.size && src.sizeHint) {
+        q.size = src.sizeHint;
+      }
 
-      const h1M = det.text.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
       const audioInfo = extractAudioInfo(
-        (h1M ? stripTags(h1M[1]) : "") +
+        h1Text +
           " " +
           metaContent(det.text, "description") +
           " " +
-          (src.prepare && src.prepare.title ? src.prepare.title : "") +
+          (p.title || "") +
+          " " +
+          (p.anchor || "") +
+          " " +
+          (src.titleText || "") +
           " " +
           (chain.fileTitle || "")
       );
 
-      const maxMirrors = 4;
-      let emitted = 0;
-      for (let j = 0; j < ordered.length && j < maxMirrors; j++) {
-        if (emitted > 0 && Date.now() > deadline) break;
+      // Emit the first alive mirror for this variant (R2 needs no probe); keep going
+      // through other sources so both 4K and 1080p variants are returned.
+      for (let j = 0; j < ordered.length && j < 4; j++) {
+        if (Date.now() > deadline) break;
         const d = ordered[j];
+        if (seenUrl[d.href]) continue;
         if (d.size && !q.size) q.size = d.size;
         let media = null;
-        try {
-          media = await probeDirect(d.href);
-        } catch (_) {
-          media = null;
+        if (d.kind === "r2") {
+          media = {
+            url: normalizeUrl(d.href),
+            finalUrl: normalizeUrl(d.href),
+            status: 206,
+            kind: "mkv",
+          };
+        } else {
+          try {
+            media = await probeDirect(d.href, d.kind);
+          } catch (_) {
+            media = null;
+          }
         }
         if (!media) continue;
-        if (seenUrl[d.href]) continue;
         seenUrl[d.href] = 1;
         const qLabel = qualityDisplay(q) || "HD";
         const titleLines = [
@@ -2156,9 +2399,8 @@ async function handleStream({ type, id, env, deadlineAt }) {
               (isSeries ? "-s" + pad2(season) : ""),
           },
         });
-        emitted++;
+        break;
       }
-      if (emitted > 0) break;
     }
     return { streams: streams.slice(0, 10) };
   } catch (_) {
@@ -2179,10 +2421,10 @@ async function handleStream({ type, id, env, deadlineAt }) {
 
 const manifest = {
   id: "community.4khub.local",
-  version: "1.0.4",
+  version: "1.0.5",
   name: "Nothing-P • 4KHub",
   description:
-    "Phim 4K/1080p gộp 4KHDHub + HDHub4u: chỉ trả chất lượng 2160p/1080p, hiển thị nhãn + dòng kiểu Fiml4K kèm dòng âm thanh (AC3/EAC3/DTS/TrueHD/Atmos...), không có catalog (chỉ meta + stream), chuẩn hoá URL + probe 1MB để loại mirror chết, CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
+    "Phim 4K/1080p gộp 4KHDHub + HDHub4u: chỉ trả chất lượng 2160p/1080p, hiển thị nhãn + dòng kiểu Fiml4K kèm dòng âm thanh (AC3/EAC3/DTS/TrueHD/Atmos...), không có catalog (chỉ meta + stream), chuẩn hoá URL + probe HEAD/nhỏ để loại mirror chết, ưu tiên 1080p/PixelDrain/R2 và giới hạn thời gian để luôn trả luồng trong timeout, CDN trực tiếp R2/Worker/CloudPaglu/PixelDrain, chạy trên máy qua Local JS",
   idPrefixes: ["4khub", "tmdb", "imdb", "tt"],
   resources: [
     { name: "meta", types: ["movie", "series"], idPrefixes: ["4khub"] },
@@ -2457,7 +2699,7 @@ async function handleStream(req) {
           type: type,
           id: hId,
           env: env,
-          deadlineAt: Math.min(startedAt + 9500, overallDeadline),
+          deadlineAt: Math.min(Date.now() + 4200, overallDeadline - 8500),
         });
         const hs = (hRes && hRes.streams) || [];
         for (let i = 0; i < hs.length; i++) {
