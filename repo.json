@@ -42,8 +42,8 @@
     {
       "id": "community.bapphim.local",
       "name": "Nothing-P • Bắp Phim",
-      "version": "1.0.0",
-      "description": "Phim 4K, Phim Lẻ & Phim Bộ Vietsub/Thuyết Minh/Song Ngữ từ bapphim.com (tìm kiếm, Mới cập nhật, Phim 4K, tự khớp TMDB/IMDb, ưu tiên 4K → VIP → FHD, tự bóc segment PNG ngụy trang qua Local Proxy)",
+      "version": "1.0.1",
+      "description": "Phim 4K, Phim Lẻ & Phim Bộ Vietsub/Thuyết Minh/Song Ngữ từ bapphim.com (tìm kiếm, Mới cập nhật, Phim 4K, tự khớp TMDB/IMDb, ưu tiên 4K → VIP → FHD, tự loại nguồn chophim.skin bị chặn/placeholder và tự bóc segment PNG ngụy trang qua Local Proxy)",
       "types": ["movie", "series"],
       "entry": "addons/bapphim.js",
       "icon": "https://bapphim.com/bap-phim-logo.png"

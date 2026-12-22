@@ -21,7 +21,7 @@ const UA =
   "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
 const ADDON_ID = "community.bapphim.local";
-const ADDON_VERSION = "1.0.0";
+const ADDON_VERSION = "1.0.1";
 const ID_PREFIX = "bapphim:";
 const DEFAULT_LOGO = "https://bapphim.com/bap-phim-logo.png";
 const DEFAULT_BACKGROUND = "https://bapphim.com/phim/bap-phim-og.jpg";
@@ -622,6 +622,12 @@ function pickEpisodes(m, season, episode) {
   return out;
 }
 
+const RE_CHOPHIM_BLOCKED = /(?:^|\/\/|\.)chophim(?:-cdn\.fun|\.skin)(?:[/:?#]|$)/i;
+
+function isBlockedChophimUrl(rawUrl) {
+  return RE_CHOPHIM_BLOCKED.test(String(rawUrl || "").trim());
+}
+
 function buildLocalProxyHint(autoUnwrapTs) {
   return {
     enabled: true,
@@ -671,10 +677,12 @@ async function resolveStreamsForMovie(m, slug, season, episode) {
     if (!ep) continue;
 
     if (kind === "hls" && ep.link_m3u8 && /^https?:\/\//i.test(String(ep.link_m3u8))) {
+      const hlsUrl = String(ep.link_m3u8).trim();
+      if (isBlockedChophimUrl(hlsUrl)) continue;
       rawStreams.push({
         name: labelOf("Bắp Phim", p.tags) + "\n" + p.serverName,
         title: [m.name, p.epName, quality].filter(Boolean).join(" — "),
-        url: String(ep.link_m3u8),
+        url: hlsUrl,
         type: "hls",
         behaviorHints: {
           notWebReady: false,
@@ -691,11 +699,12 @@ async function resolveStreamsForMovie(m, slug, season, episode) {
       const data = await apiGet("/cobe/stream/" + encodeURIComponent(String(ep.id)));
       if (!data || !data.ok || !data.playUrl) continue;
 
-      const playUrl = String(data.playUrl);
+      const playUrl = String(data.playUrl).trim();
       const playable =
         data.mode === "hls" &&
         /^https?:\/\//i.test(playUrl) &&
-        !/\.php(\?|$)/i.test(playUrl);
+        !/\.php(\?|$)/i.test(playUrl) &&
+        !isBlockedChophimUrl(playUrl);
       if (!playable) continue;
 
       const ds = String(data.server || "").trim();
