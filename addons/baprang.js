@@ -95,10 +95,10 @@ for (let gj = 0; gj < GENRE_CATALOGS.length; gj++) {
 
 const manifest = {
   id: "community.baprang.local",
-  version: "1.2.3",
+  version: "1.2.4",
   name: "Nothing-P • Baprang",
   description:
-    "Phim Vietsub, Lồng Tiếng, Thuyết Minh từ Baprang (tự lấy domain động từ phimlongtieng.app; nhiều nguồn: Motchill HLS, Rophim HLS, Abyss MP4, LoadVid HLS; giải mã CryptoJS PBKDF2-SHA512 + AES-256-CBC, Abyss AES-256-CTR + MD5; Abyss phát trực tiếp qua localProxy abyss-cdn; HLS gửi Referer/Origin theo đúng trang player nguồn và tự lọc playlist HLS quảng cáo)",
+    "Phim Vietsub, Lồng Tiếng, Thuyết Minh từ Baprang (tự lấy domain động từ phimlongtieng.app; nhiều nguồn: Motchill HLS, Rophim HLS, Abyss MP4, LoadVid HLS; giải mã CryptoJS PBKDF2-SHA512 + AES-256-CBC, Abyss AES-256-CTR + MD5; Abyss phát trực tiếp qua localProxy abyss-cdn; HLS gửi Referer/Origin theo đúng trang player nguồn)",
   idPrefixes: ["baprang", "tmdb", "imdb", "tt"],
   resources: [
     "catalog",
@@ -1429,86 +1429,6 @@ function buildLoadVidStreamCard(streamUrl, detail, metaInfo, audioLabel) {
   };
 }
 
-function resolveUrlAgainst(baseUrl, refUrl) {
-  const ref = String(refUrl || "").trim();
-  if (!ref) return "";
-  if (/^https?:\/\//i.test(ref)) return ref;
-  try {
-    return new URL(ref, baseUrl).toString();
-  } catch (_) {
-    const originMatch = String(baseUrl || "").match(/^(https?:\/\/[^\/?#]+)/i);
-    if (!originMatch) return "";
-    if (ref.charAt(0) === "/") return originMatch[1] + ref;
-    return originMatch[1] + "/" + ref;
-  }
-}
-
-function firstPlaylistVariantUrl(playlistUrl, text) {
-  const lines = String(text || "").split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (line && line.charAt(0) !== "#") {
-      return resolveUrlAgainst(playlistUrl, line);
-    }
-  }
-  return "";
-}
-
-function looksLikeAdPlaylist(text) {
-  const lines = String(text || "").split(/\r?\n/);
-  let total = 0;
-  let ad = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line || line.charAt(0) === "#") continue;
-    total++;
-    if (/tiktokcdn\.com\/ad-site|ad-site-i18n|~tplv-[^\/?#]*\.image(?:$|[?#])/i.test(line)) {
-      ad++;
-    }
-  }
-  return total > 0 && ad === total;
-}
-
-async function inspectHlsPlaylist(playlistUrl, requestHeaders, depth) {
-  try {
-    const headers = {
-      "User-Agent": MOBILE_USER_AGENT,
-      Accept: "application/vnd.apple.mpegurl,*/*;q=0.8",
-    };
-    const provided = requestHeaders || {};
-    for (const hk in provided) {
-      if (Object.prototype.hasOwnProperty.call(provided, hk)) headers[hk] = provided[hk];
-    }
-    if (!headers.Referer) headers.Referer = BASE_URL + "/";
-    const res = await fetch(playlistUrl, { headers: headers });
-    if (!res || !res.ok) {
-      return { usable: false, reason: "http_" + ((res && res.status) || 0) };
-    }
-    const text = await res.text();
-    if (!text || text.indexOf("#EXTM3U") === -1) {
-      return { usable: false, reason: "not_m3u8" };
-    }
-    const d = depth || 0;
-    if (/#EXT-X-STREAM-INF/i.test(text)) {
-      if (d >= 2) return { usable: true, reason: "master" };
-      const variantUrl = firstPlaylistVariantUrl(playlistUrl, text);
-      if (!variantUrl) return { usable: false, reason: "no_variant" };
-      return await inspectHlsPlaylist(variantUrl, requestHeaders, d + 1);
-    }
-    const lines = text.split(/\r?\n/);
-    let segmentCount = 0;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (line && line.charAt(0) !== "#") segmentCount++;
-    }
-    if (!segmentCount) return { usable: false, reason: "no_segments" };
-    if (looksLikeAdPlaylist(text)) return { usable: false, reason: "ad_playlist" };
-    return { usable: true, reason: "ok" };
-  } catch (_) {
-    return { usable: false, reason: "fetch_error" };
-  }
-}
-
 function addM3u8Candidate(list, rawUrl) {
   const s = decodeHtml(String(rawUrl || "").trim()).replace(/\\\//g, "/");
   if (!/^https?:\/\//i.test(s)) return;
@@ -1873,10 +1793,11 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
   const seenStreamUrls = {};
 
   // 3. HLS sources (Motchill, Rophim, ...), one card per server.
-  // Validate playlists concurrently with Abyss/LoadVid resolution and drop
-  // ad-only placeholder playlists (e.g. tiktokcdn ad-site .image segments).
+  // Do not pre-validate/drop playlists here: non-browser HTTP clients can
+  // receive an ad-only decoy playlist from the origin/CDN while the real
+  // browser/player gets the actual stream. Always emit the card with
+  // source-specific Referer/Origin and let the player resolve it.
   const seenHlsSources = {};
-  const hlsCandidates = [];
   for (let a = 0; a < m3u8Candidates.length; a++) {
     const url = m3u8Candidates[a];
     if (seenStreamUrls[url]) continue;
@@ -1887,11 +1808,8 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
     seenStreamUrls[url] = true;
     const pageMeta = hlsMetaByUrl[url] || null;
     const headers = buildHlsRequestHeaders(url, pageMeta, sourceName, playerOrigins);
-    hlsCandidates.push({ url: url, sourceName: sourceName, headers: headers });
+    streams.push(buildHlsStreamCard(url, detail, metaInfo, audioLabel, sourceName, headers));
   }
-  const hlsChecks = hlsCandidates.map(function (cand) {
-    return inspectHlsPlaylist(cand.url, cand.headers, 0);
-  });
 
   // 4. AbyssCDN MP4 sources (1080p+)
   const abyssStreams = [];
@@ -1927,21 +1845,6 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
     }
   }
 
-  const hlsResults = await Promise.all(hlsChecks);
-  for (let h = 0; h < hlsCandidates.length; h++) {
-    if (hlsResults[h] && hlsResults[h].usable) {
-      streams.push(
-        buildHlsStreamCard(
-          hlsCandidates[h].url,
-          detail,
-          metaInfo,
-          audioLabel,
-          hlsCandidates[h].sourceName,
-          hlsCandidates[h].headers
-        )
-      );
-    }
-  }
   for (let x = 0; x < abyssStreams.length; x++) streams.push(abyssStreams[x]);
   for (let y = 0; y < loadVidStreams.length; y++) streams.push(loadVidStreams[y]);
 
