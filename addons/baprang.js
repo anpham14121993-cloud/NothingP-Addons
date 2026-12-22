@@ -95,10 +95,10 @@ for (let gj = 0; gj < GENRE_CATALOGS.length; gj++) {
 
 const manifest = {
   id: "community.baprang.local",
-  version: "1.2.2",
+  version: "1.2.3",
   name: "Nothing-P • Baprang",
   description:
-    "Phim Vietsub, Lồng Tiếng, Thuyết Minh từ Baprang (tự lấy domain động từ phimlongtieng.app; nhiều nguồn: Motchill HLS, Rophim HLS, Abyss MP4, LoadVid HLS; giải mã CryptoJS PBKDF2-SHA512 + AES-256-CBC, Abyss AES-256-CTR + MD5; Abyss phát trực tiếp qua localProxy abyss-cdn, tự lọc playlist HLS quảng cáo)",
+    "Phim Vietsub, Lồng Tiếng, Thuyết Minh từ Baprang (tự lấy domain động từ phimlongtieng.app; nhiều nguồn: Motchill HLS, Rophim HLS, Abyss MP4, LoadVid HLS; giải mã CryptoJS PBKDF2-SHA512 + AES-256-CBC, Abyss AES-256-CTR + MD5; Abyss phát trực tiếp qua localProxy abyss-cdn; HLS gửi Referer/Origin theo đúng trang player nguồn và tự lọc playlist HLS quảng cáo)",
   idPrefixes: ["baprang", "tmdb", "imdb", "tt"],
   resources: [
     "catalog",
@@ -1289,11 +1289,62 @@ function sourceNameForM3u8(url) {
   return first ? first.charAt(0).toUpperCase() + first.slice(1) : "Server";
 }
 
-function buildHlsStreamCard(streamUrl, detail, metaInfo, audioLabel, sourceName) {
+function originOfUrl(url) {
+  const m = String(url || "").match(/^(https?:\/\/[^\/?#]+)/i);
+  return m ? m[1] : "";
+}
+
+function buildHlsRequestHeaders(streamUrl, pageMeta, sourceName, playerOrigins) {
   const headers = {
     "User-Agent": MOBILE_USER_AGENT,
-    Referer: BASE_URL + "/",
+    "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
   };
+  const streamOrigin = originOfUrl(streamUrl);
+  const playerPageUrl =
+    pageMeta && pageMeta.playerPageUrl ? String(pageMeta.playerPageUrl) : "";
+  const pageKind = (pageMeta && pageMeta.playerPageKind) || "";
+  let pageOrigin = originOfUrl(playerPageUrl);
+  if (!pageOrigin && playerOrigins && pageKind) pageOrigin = playerOrigins[pageKind] || "";
+  const sameOrigin =
+    pageOrigin && streamOrigin && pageOrigin.toLowerCase() === streamOrigin.toLowerCase();
+
+  let referer = "";
+  let origin = "";
+  if (sameOrigin) {
+    // Same-origin HLS request (e.g. Motchill play2.php -> pmm2/*.m3u8):
+    // browser sends the exact player page as Referer and no Origin header.
+    referer = playerPageUrl || pageOrigin + "/";
+  } else if (pageOrigin) {
+    // Cross-origin HLS request (e.g. Rophim play5.php on Motchill -> player.rophim12.com):
+    // browser applies strict-origin-when-cross-origin plus CORS Origin.
+    referer = pageOrigin + "/";
+    origin = pageOrigin;
+  } else if (sourceName === "Motchill" && streamOrigin) {
+    referer = streamOrigin + "/";
+  } else {
+    referer = BASE_URL + "/";
+  }
+
+  headers.Referer = safeAsciiUrl(referer);
+  if (origin) headers.Origin = safeAsciiUrl(origin);
+  return headers;
+}
+
+function buildHlsStreamCard(
+  streamUrl,
+  detail,
+  metaInfo,
+  audioLabel,
+  sourceName,
+  requestHeaders
+) {
+  const headers = {};
+  const provided = requestHeaders || {};
+  for (const hk in provided) {
+    if (Object.prototype.hasOwnProperty.call(provided, hk)) headers[hk] = provided[hk];
+  }
+  if (!headers["User-Agent"]) headers["User-Agent"] = MOBILE_USER_AGENT;
+  if (!headers.Referer) headers.Referer = BASE_URL + "/";
   const label = audioLabel || metaInfo.audioFallback || "";
   const titleLine = metaInfo.displayTitle || detail.title || "";
   const srcName = sourceName || "Server";
@@ -1418,15 +1469,18 @@ function looksLikeAdPlaylist(text) {
   return total > 0 && ad === total;
 }
 
-async function inspectHlsPlaylist(playlistUrl, referer, depth) {
+async function inspectHlsPlaylist(playlistUrl, requestHeaders, depth) {
   try {
-    const res = await fetch(playlistUrl, {
-      headers: {
-        "User-Agent": MOBILE_USER_AGENT,
-        Accept: "application/vnd.apple.mpegurl,*/*;q=0.8",
-        Referer: referer || BASE_URL + "/",
-      },
-    });
+    const headers = {
+      "User-Agent": MOBILE_USER_AGENT,
+      Accept: "application/vnd.apple.mpegurl,*/*;q=0.8",
+    };
+    const provided = requestHeaders || {};
+    for (const hk in provided) {
+      if (Object.prototype.hasOwnProperty.call(provided, hk)) headers[hk] = provided[hk];
+    }
+    if (!headers.Referer) headers.Referer = BASE_URL + "/";
+    const res = await fetch(playlistUrl, { headers: headers });
     if (!res || !res.ok) {
       return { usable: false, reason: "http_" + ((res && res.status) || 0) };
     }
@@ -1439,7 +1493,7 @@ async function inspectHlsPlaylist(playlistUrl, referer, depth) {
       if (d >= 2) return { usable: true, reason: "master" };
       const variantUrl = firstPlaylistVariantUrl(playlistUrl, text);
       if (!variantUrl) return { usable: false, reason: "no_variant" };
-      return await inspectHlsPlaylist(variantUrl, referer, d + 1);
+      return await inspectHlsPlaylist(variantUrl, requestHeaders, d + 1);
     }
     const lines = text.split(/\r?\n/);
     let segmentCount = 0;
@@ -1462,12 +1516,21 @@ function addM3u8Candidate(list, rawUrl) {
   if (list.indexOf(s) === -1) list.push(s);
 }
 
-function decodeHashCandidate(token, list) {
+function decodeHashCandidate(token, list, meta, pageUrl) {
   try {
     const cleanTok = safeDecode(String(token || "")).trim();
     if (!cleanTok) return;
     const decoded = bytesToUtf8(base64ToBytes(cleanTok)).trim();
-    if (/^https?:\/\//i.test(decoded)) addM3u8Candidate(list, decoded);
+    if (!/^https?:\/\//i.test(decoded)) return;
+    addM3u8Candidate(list, decoded);
+    if (meta && pageUrl && /\.m3u8(?:$|[?#])/i.test(decoded)) {
+      meta[decoded] = meta[decoded] || {};
+      if (!meta[decoded].playerPageUrl) meta[decoded].playerPageUrl = pageUrl;
+      if (!meta[decoded].playerPageKind) {
+        if (/play2\.php/i.test(pageUrl)) meta[decoded].playerPageKind = "play2";
+        else if (/play5\.php/i.test(pageUrl)) meta[decoded].playerPageKind = "play5";
+      }
+    }
   } catch (_) {}
 }
 
@@ -1476,6 +1539,31 @@ function collectHashParams(text, list) {
   let m;
   while ((m = re.exec(String(text || ""))) !== null) {
     decodeHashCandidate(m[1], list);
+  }
+}
+
+function collectPlayerPageLinks(text, list, meta, origins) {
+  const clean = String(text || "").replace(/\\\//g, "/");
+  const re = /https?:\/\/[^\s"'<>\\]+\/(play[25])\.php\?[^\s"'<>\\]+/gi;
+  let m;
+  while ((m = re.exec(clean)) !== null) {
+    const pageUrl = decodeHtml(m[0]).replace(/&amp;/g, "&");
+    const kind = String(m[1] || "").toLowerCase();
+    const pageOrigin = originOfUrl(pageUrl);
+    if (origins && pageOrigin && !origins[kind]) origins[kind] = pageOrigin;
+    const hm = pageUrl.match(/[?&]hash=([A-Za-z0-9_\-=%]+)/i);
+    if (!hm) continue;
+    try {
+      const cleanTok = safeDecode(hm[1]).trim();
+      const decoded = bytesToUtf8(base64ToBytes(cleanTok)).trim();
+      if (!/^https?:\/\//i.test(decoded)) continue;
+      addM3u8Candidate(list, decoded);
+      if (meta && /\.m3u8(?:$|[?#])/i.test(decoded)) {
+        meta[decoded] = meta[decoded] || {};
+        if (!meta[decoded].playerPageUrl) meta[decoded].playerPageUrl = pageUrl;
+        if (!meta[decoded].playerPageKind) meta[decoded].playerPageKind = kind;
+      }
+    } catch (_) {}
   }
 }
 
@@ -1698,6 +1786,8 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
   const audioLabel = watch.audioLabel || metaInfo.audioFallback || "";
 
   const m3u8Candidates = [];
+  const hlsMetaByUrl = {};
+  const playerOrigins = {};
   const abyssCandidates = [];
   const loadvidCandidates = [];
   const playerPages = [];
@@ -1728,7 +1818,7 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
     }
     const hm = s.match(/[?&]hash=([A-Za-z0-9_\-=%]+)/i);
     if (hm) {
-      decodeHashCandidate(hm[1], m3u8Candidates);
+      decodeHashCandidate(hm[1], m3u8Candidates, hlsMetaByUrl, s);
       if (/play2\.php/i.test(s)) return;
     }
     if (/vpm\.php|play2\.php/i.test(s)) {
@@ -1755,6 +1845,10 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
     const pageRes = await fetchText(pageUrl, watchUrl);
     if (!pageRes.ok || !pageRes.text) continue;
     const clean = stripComments(pageRes.text);
+
+    // Associate play2.php/play5.php player pages with their decoded m3u8 URLs
+    // so HLS requests can mirror the browser's Referer/Origin per source.
+    collectPlayerPageLinks(clean, m3u8Candidates, hlsMetaByUrl, playerOrigins);
 
     // Raw hash=<base64> values (direct m3u8 URLs)
     collectHashParams(clean, m3u8Candidates);
@@ -1791,10 +1885,12 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
     if (seenHlsSources[sourceKey]) continue;
     seenHlsSources[sourceKey] = true;
     seenStreamUrls[url] = true;
-    hlsCandidates.push({ url: url, sourceName: sourceName });
+    const pageMeta = hlsMetaByUrl[url] || null;
+    const headers = buildHlsRequestHeaders(url, pageMeta, sourceName, playerOrigins);
+    hlsCandidates.push({ url: url, sourceName: sourceName, headers: headers });
   }
   const hlsChecks = hlsCandidates.map(function (cand) {
-    return inspectHlsPlaylist(cand.url, BASE_URL + "/", 0);
+    return inspectHlsPlaylist(cand.url, cand.headers, 0);
   });
 
   // 4. AbyssCDN MP4 sources (1080p+)
@@ -1840,7 +1936,8 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
           detail,
           metaInfo,
           audioLabel,
-          hlsCandidates[h].sourceName
+          hlsCandidates[h].sourceName,
+          hlsCandidates[h].headers
         )
       );
     }
