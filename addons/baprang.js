@@ -11,8 +11,9 @@
  *  - vpm.php exposes multiple backend sources: Motchill HLS, Rophim HLS,
  *    AbyssCDN MP4 (AES-256-CTR + MD5 /sora/ path), LoadVid HLS (POST resolve-token)
  *  - Emits one stream card per resolved source; HLS via localProxy hls-rewrite +
- *    autoUnwrapTs, Abyss MP4 via localProxy http-headers (Referer), LoadVid via
- *    data:application/vnd.apple.mpegurl manifest
+ *    autoUnwrapTs (ad-only placeholder playlists are filtered out), Abyss MP4 via
+ *    native localProxy abyss-cdn chunk mode (direct Edge-CDN chunks + fristDatas
+ *    head), LoadVid via data:application/vnd.apple.mpegurl manifest
  *  - Supports native baprang:<slug> IDs and cross-addon tmdb: / imdb: / tt IDs
  */
 
@@ -94,10 +95,10 @@ for (let gj = 0; gj < GENRE_CATALOGS.length; gj++) {
 
 const manifest = {
   id: "community.baprang.local",
-  version: "1.2.1",
+  version: "1.2.2",
   name: "Nothing-P • Baprang",
   description:
-    "Phim Vietsub, Lồng Tiếng, Thuyết Minh từ Baprang (tự lấy domain động từ phimlongtieng.app; nhiều nguồn: Motchill HLS, Rophim HLS, Abyss MP4, LoadVid HLS; giải mã CryptoJS PBKDF2-SHA512 + AES-256-CBC, Abyss AES-256-CTR + MD5)",
+    "Phim Vietsub, Lồng Tiếng, Thuyết Minh từ Baprang (tự lấy domain động từ phimlongtieng.app; nhiều nguồn: Motchill HLS, Rophim HLS, Abyss MP4, LoadVid HLS; giải mã CryptoJS PBKDF2-SHA512 + AES-256-CBC, Abyss AES-256-CTR + MD5; Abyss phát trực tiếp qua localProxy abyss-cdn, tự lọc playlist HLS quảng cáo)",
   idPrefixes: ["baprang", "tmdb", "imdb", "tt"],
   resources: [
     "catalog",
@@ -1320,10 +1321,10 @@ function buildHlsStreamCard(streamUrl, detail, metaInfo, audioLabel, sourceName)
   };
 }
 
-function buildAbyssStreamCard(streamUrl, detail, metaInfo, audioLabel, src, referer) {
+function buildAbyssStreamCard(streamUrl, detail, metaInfo, audioLabel, src, localProxyHint) {
   const headers = {
     "User-Agent": MOBILE_USER_AGENT,
-    Referer: referer,
+    Referer: "https://abysscdn.com/",
   };
   const qual = String(src.label || "HD");
   const codec = String(src.codec || "h264").toUpperCase();
@@ -1350,7 +1351,7 @@ function buildAbyssStreamCard(streamUrl, detail, metaInfo, audioLabel, src, refe
       proxyHeaders: {
         request: headers,
       },
-      localProxy: {
+      localProxy: localProxyHint || {
         enabled: true,
         mode: "http-headers",
         contentType: "video/mp4",
@@ -1375,6 +1376,83 @@ function buildLoadVidStreamCard(streamUrl, detail, metaInfo, audioLabel) {
       filename: "loadvid.m3u8",
     },
   };
+}
+
+function resolveUrlAgainst(baseUrl, refUrl) {
+  const ref = String(refUrl || "").trim();
+  if (!ref) return "";
+  if (/^https?:\/\//i.test(ref)) return ref;
+  try {
+    return new URL(ref, baseUrl).toString();
+  } catch (_) {
+    const originMatch = String(baseUrl || "").match(/^(https?:\/\/[^\/?#]+)/i);
+    if (!originMatch) return "";
+    if (ref.charAt(0) === "/") return originMatch[1] + ref;
+    return originMatch[1] + "/" + ref;
+  }
+}
+
+function firstPlaylistVariantUrl(playlistUrl, text) {
+  const lines = String(text || "").split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (line && line.charAt(0) !== "#") {
+      return resolveUrlAgainst(playlistUrl, line);
+    }
+  }
+  return "";
+}
+
+function looksLikeAdPlaylist(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  let total = 0;
+  let ad = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line.charAt(0) === "#") continue;
+    total++;
+    if (/tiktokcdn\.com\/ad-site|ad-site-i18n|~tplv-[^\/?#]*\.image(?:$|[?#])/i.test(line)) {
+      ad++;
+    }
+  }
+  return total > 0 && ad === total;
+}
+
+async function inspectHlsPlaylist(playlistUrl, referer, depth) {
+  try {
+    const res = await fetch(playlistUrl, {
+      headers: {
+        "User-Agent": MOBILE_USER_AGENT,
+        Accept: "application/vnd.apple.mpegurl,*/*;q=0.8",
+        Referer: referer || BASE_URL + "/",
+      },
+    });
+    if (!res || !res.ok) {
+      return { usable: false, reason: "http_" + ((res && res.status) || 0) };
+    }
+    const text = await res.text();
+    if (!text || text.indexOf("#EXTM3U") === -1) {
+      return { usable: false, reason: "not_m3u8" };
+    }
+    const d = depth || 0;
+    if (/#EXT-X-STREAM-INF/i.test(text)) {
+      if (d >= 2) return { usable: true, reason: "master" };
+      const variantUrl = firstPlaylistVariantUrl(playlistUrl, text);
+      if (!variantUrl) return { usable: false, reason: "no_variant" };
+      return await inspectHlsPlaylist(variantUrl, referer, d + 1);
+    }
+    const lines = text.split(/\r?\n/);
+    let segmentCount = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (line && line.charAt(0) !== "#") segmentCount++;
+    }
+    if (!segmentCount) return { usable: false, reason: "no_segments" };
+    if (looksLikeAdPlaylist(text)) return { usable: false, reason: "ad_playlist" };
+    return { usable: true, reason: "ok" };
+  } catch (_) {
+    return { usable: false, reason: "fetch_error" };
+  }
 }
 
 function addM3u8Candidate(list, rawUrl) {
@@ -1440,14 +1518,44 @@ async function resolveAbyssStreams(providerUrl, detail, metaInfo, audioLabel, wa
 
     const domains = Array.isArray(mp4.domains) ? mp4.domains : [];
     if (!domains.length) return out;
+    const fristDatas = Array.isArray(mp4.fristDatas) ? mp4.fristDatas : [];
 
-    const originMatch = String(providerUrl).match(/^(https?:\/\/[^\/?#]+)/i);
-    const referer = (originMatch ? originMatch[1] : "https://abysscdn.com") + "/";
+    const isR2Source = function (src) {
+      return Boolean(
+        src &&
+          src.url &&
+          src.path &&
+          Number(src.partSize) > 0 &&
+          /^https?:\/\//i.test(String(src.url))
+      );
+    };
+
+    const findFristData = function (src) {
+      if (!src) return null;
+      for (let i = 0; i < fristDatas.length; i++) {
+        const f = fristDatas[i];
+        if (!f || !f.url || !f.partSize) continue;
+        if (Number(f.size) !== Number(src.size)) continue;
+        if (Number(f.res_id) !== Number(src.res_id)) continue;
+        if (
+          f.codec &&
+          src.codec &&
+          String(f.codec).toLowerCase() !== String(src.codec).toLowerCase()
+        ) {
+          continue;
+        }
+        return f;
+      }
+      return null;
+    };
 
     const sources = mp4.sources.slice().sort(function (a, b) {
       const qa = parseInt(String((a && a.label) || "0"), 10) || 0;
       const qb = parseInt(String((b && b.label) || "0"), 10) || 0;
-      return qb - qa;
+      if (qb !== qa) return qb - qa;
+      const sa = isR2Source(a) ? 2 : findFristData(a) ? 1 : 0;
+      const sb = isR2Source(b) ? 2 : findFristData(b) ? 1 : 0;
+      return sb - sa;
     });
 
     const seenLabels = {};
@@ -1460,22 +1568,69 @@ async function resolveAbyssStreams(providerUrl, detail, metaInfo, audioLabel, wa
       const lblKey = String(src.label || "HD").toLowerCase();
       if (seenLabels[lblKey]) continue;
       seenLabels[lblKey] = true;
+
+      const isR2 = isR2Source(src);
       const sub = String(src.sub || "");
       let dom = "";
       for (let d = 0; d < domains.length; d++) {
         if (sub && String(domains[d]).indexOf(sub) !== -1) {
-          dom = domains[d];
+          dom = String(domains[d]);
           break;
         }
       }
-      if (!dom) dom = domains[0];
-      if (!dom) continue;
+      if (!dom) dom = String(domains[0] || "");
+      if (!isR2 && !dom) continue;
+      const fallbackDom =
+        dom || String(src.url).replace(/^https?:\/\//i, "").split("/")[0];
 
       const urlPath =
         "/mp4/" + datas.md5_id + "/" + src.res_id + "/" + src.size + "?v=" + datas.slug;
       const enc = abyssEncryptSoraPath(urlPath, src.size);
-      const mp4Url = "https://" + dom + "/sora/" + src.size + "/" + enc;
-      out.push(buildAbyssStreamCard(mp4Url, detail, metaInfo, audioLabel, src, referer));
+      const mp4Url = "https://" + fallbackDom + "/sora/" + src.size + "/" + enc;
+
+      const proxyHeaders = {
+        "User-Agent": MOBILE_USER_AGENT,
+        Referer: "https://abysscdn.com/",
+      };
+      let hint;
+      if (isR2) {
+        const r2Base =
+          String(src.url).replace(/\/+$/, "") +
+          "/" +
+          String(src.path).replace(/^\/+/, "");
+        const r2File = String(src.path).split("/").pop() || "";
+        hint = {
+          enabled: true,
+          mode: "abyss-cdn",
+          abyssType: "r2",
+          totalSize: Number(src.size),
+          partSize: Number(src.partSize),
+          baseUrl: r2Base,
+          headDecryptKey: r2File,
+          contentType: "video/mp4",
+          headers: proxyHeaders,
+        };
+      } else {
+        hint = {
+          enabled: true,
+          mode: "abyss-cdn",
+          abyssType: "chunk",
+          totalSize: Number(src.size),
+          partSize: 2097152,
+          baseUrl: "https://" + dom,
+          abyssMd5Id: String(datas.md5_id),
+          abyssResId: Number(src.res_id),
+          contentType: "video/mp4",
+          headers: proxyHeaders,
+        };
+        const fd = findFristData(src);
+        if (fd) {
+          hint.firstDataUrl = String(fd.url);
+          hint.firstDataSize = Number(fd.partSize);
+        }
+      }
+
+      out.push(buildAbyssStreamCard(mp4Url, detail, metaInfo, audioLabel, src, hint));
     }
   } catch (_) {}
   return out;
@@ -1623,8 +1778,11 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
   const streams = [];
   const seenStreamUrls = {};
 
-  // 3. HLS sources (Motchill, Rophim, ...), one card per server
+  // 3. HLS sources (Motchill, Rophim, ...), one card per server.
+  // Validate playlists concurrently with Abyss/LoadVid resolution and drop
+  // ad-only placeholder playlists (e.g. tiktokcdn ad-site .image segments).
   const seenHlsSources = {};
+  const hlsCandidates = [];
   for (let a = 0; a < m3u8Candidates.length; a++) {
     const url = m3u8Candidates[a];
     if (seenStreamUrls[url]) continue;
@@ -1633,10 +1791,14 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
     if (seenHlsSources[sourceKey]) continue;
     seenHlsSources[sourceKey] = true;
     seenStreamUrls[url] = true;
-    streams.push(buildHlsStreamCard(url, detail, metaInfo, audioLabel, sourceName));
+    hlsCandidates.push({ url: url, sourceName: sourceName });
   }
+  const hlsChecks = hlsCandidates.map(function (cand) {
+    return inspectHlsPlaylist(cand.url, BASE_URL + "/", 0);
+  });
 
   // 4. AbyssCDN MP4 sources (1080p+)
+  const abyssStreams = [];
   for (let b = 0; b < abyssCandidates.length && b < 2; b++) {
     const cards = await resolveAbyssStreams(
       abyssCandidates[b],
@@ -1648,11 +1810,12 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
     for (let k = 0; k < cards.length; k++) {
       if (seenStreamUrls[cards[k].url]) continue;
       seenStreamUrls[cards[k].url] = true;
-      streams.push(cards[k]);
+      abyssStreams.push(cards[k]);
     }
   }
 
   // 5. LoadVid HLS (POST resolve-token -> data: manifest)
+  const loadVidStreams = [];
   for (let c = 0; c < loadvidCandidates.length && c < 2; c++) {
     const cards = await resolveLoadVidStreams(
       loadvidCandidates[c],
@@ -1664,9 +1827,26 @@ async function resolveStreamsFromWatch(watchPath, detail, metaInfo) {
     for (let k2 = 0; k2 < cards.length; k2++) {
       if (seenStreamUrls[cards[k2].url]) continue;
       seenStreamUrls[cards[k2].url] = true;
-      streams.push(cards[k2]);
+      loadVidStreams.push(cards[k2]);
     }
   }
+
+  const hlsResults = await Promise.all(hlsChecks);
+  for (let h = 0; h < hlsCandidates.length; h++) {
+    if (hlsResults[h] && hlsResults[h].usable) {
+      streams.push(
+        buildHlsStreamCard(
+          hlsCandidates[h].url,
+          detail,
+          metaInfo,
+          audioLabel,
+          hlsCandidates[h].sourceName
+        )
+      );
+    }
+  }
+  for (let x = 0; x < abyssStreams.length; x++) streams.push(abyssStreams[x]);
+  for (let y = 0; y < loadVidStreams.length; y++) streams.push(loadVidStreams[y]);
 
   return streams;
 }

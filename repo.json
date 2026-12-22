@@ -33,8 +33,8 @@
     {
       "id": "community.baprang.local",
       "name": "Nothing-P • Baprang",
-      "version": "1.2.1",
-      "description": "Phim Vietsub, Lồng Tiếng, Thuyết Minh từ Baprang (tự lấy domain động từ phimlongtieng.app; nhiều nguồn: Motchill HLS, Rophim HLS, Abyss MP4, LoadVid HLS; giải mã CryptoJS PBKDF2-SHA512 + AES-256-CBC, Abyss AES-256-CTR + MD5)",
+      "version": "1.2.2",
+      "description": "Phim Vietsub, Lồng Tiếng, Thuyết Minh từ Baprang (tự lấy domain động từ phimlongtieng.app; nhiều nguồn: Motchill HLS, Rophim HLS, Abyss MP4, LoadVid HLS; giải mã CryptoJS PBKDF2-SHA512 + AES-256-CBC, Abyss AES-256-CTR + MD5; Abyss phát trực tiếp qua localProxy abyss-cdn, tự lọc playlist HLS quảng cáo)",
       "types": ["movie", "series"],
       "entry": "addons/baprang.js",
       "icon": "https://www.phimlongtieng.app/favicon.ico"
