@@ -47,6 +47,15 @@
       "types": ["movie", "series"],
       "entry": "addons/bapphim.js",
       "icon": "https://bapphim.com/bap-phim-logo.png"
+    },
+    {
+      "id": "community.vodphim.local",
+      "name": "Nothing-P • VodPhim",
+      "version": "1.0.0",
+      "description": "Kho phim VodPhim.com — phim lẻ, phim bộ, phim 4K, chiếu rạp, Vietsub / Thuyết Minh (tìm kiếm, tự khớp TMDB/IMDb, đối chiếu nguồn HLS trực tiếp PA/NC + phụ đề, chạy trên máy qua Local Proxy)",
+      "types": ["movie", "series"],
+      "entry": "addons/vodphim.js",
+      "icon": "https://vodphim.com/favicon.ico"
     }
   ]
 }
