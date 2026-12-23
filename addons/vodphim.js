@@ -27,7 +27,7 @@ const UA_MOBILE =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 
 const ADDON_ID = "community.vodphim.local";
-const ADDON_VERSION = "1.0.0";
+const ADDON_VERSION = "1.0.1";
 const ID_PREFIX = "vodphim:";
 const DEFAULT_LOGO = SITE + "/favicon.ico";
 const STREAM_BUDGET_MS = 20000;
@@ -1348,8 +1348,9 @@ async function handleMeta({ type, id }) {
     if (Array.isArray(m.actor) && m.actor.length > 0) meta.cast = m.actor;
     if (Array.isArray(m.director) && m.director.length > 0) meta.director = m.director;
     if (m.time) meta.runtime = String(m.time);
+    // Aio-Stream MetaDto.country is a String (comma-separated); an array would fail Moshi parsing
     const countries = namesOf(m.country);
-    if (countries.length > 0) meta.country = countries;
+    if (countries.length > 0) meta.country = countries.join(", ");
 
     return { meta: meta };
   } catch (_) {
